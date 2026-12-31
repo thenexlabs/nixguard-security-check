@@ -1,0 +1,30 @@
+name: NixGuard security check
+description: Finds leaked keys and packages with known vulnerabilities in a pull request. Free, no account needed.
+author: NEX Level Labs Inc.
+branding:
+  icon: shield
+  color: green
+inputs:
+  fail-on:
+    description: 'The least serious finding that stops the check: critical, high, medium, low, or never to only report.'
+    default: high
+  ignore-paths:
+    description: Files or folders to leave out, one per line.
+    default: ''
+  ignore-advisories:
+    description: Advisory ids you have decided to accept, such as GHSA-xxxx-xxxx-xxxx, one per line.
+    default: ''
+  fail-if-incomplete:
+    description: 'true to also stop the check when something could not be checked.'
+    default: 'false'
+  token:
+    description: The token used to read the pull request. The one GitHub makes for the job is enough.
+    default: ${{ github.token }}
+outputs:
+  findings:
+    description: How many things were found, stopping or not.
+  complete:
+    description: '"true" when everything could be checked, "false" when the summary lists something that was not.'
+runs:
+  using: node24
+  main: dist/index.js
