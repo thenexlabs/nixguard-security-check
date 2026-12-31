@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { afterEach, test } from 'node:test';
 import { isIgnored, main } from '../dist/main.js';
 import { annotation, plain } from '../dist/report.js';
-import { compareVersions, cvss3, dependencyFinding, parseDependencies, secretOnLine } from '../dist/scan.js';
+import { compareVersions, cvss3, dependencyFinding, parseDependencies, readOsvVuln, secretOnLine } from '../dist/scan.js';
 
 const HEAD = 'a'.repeat(40), TIP = 'b'.repeat(40), START = 'c'.repeat(40);
 const KEY = 'AKIA' + 'ABCDEFGHIJKLMNOP'; // made up, and put together here so that no scanner reads it as one
@@ -204,7 +204,7 @@ test('a renamed file, more than one page, a refused name and more than 40 adviso
 test('the advice names one version that is free of all of them', async () => {
   const affected = events => [{ package: { name: 'lodash' }, ranges: [{ type: 'GIT', events: [{ fixed: 'abcdef0123' }] }, { type: 'SEMVER', events }] }];
   const high = { database_specific: { severity: 'HIGH' } };
-  const r = await run({ ...upgraded, osv: () => ['A-1', 'B-1'], records: { 'A-1': { id: 'A-1', ...high, affected: affected([{ fixed: '3.0.1' }, { fixed: '4.17.21' }]) }, 'B-1': { id: 'B-1', ...high, affected: affected([{ fixed: '4.17.23' }, { fixed: '5.0.0' }]) } } });
+  const r = await run({ ...upgraded, osv: () => ['A-1', 'B-1'], records: { 'A-1': { id: 'A-1', ...high, affected: affected([{ introduced: '0' }, { fixed: '3.0.1' }, { introduced: '4.0.0' }, { fixed: '4.17.21' }]) }, 'B-1': { id: 'B-1', ...high, affected: affected([{ introduced: '4.0.0' }, { fixed: '4.17.23' }]) } } });
   assert.match(r.printed, /has 2 known vulnerabilities/);
   assert.match(r.printed, /Upgrade lodash to 4\.17\.23 or later\./);
   const twins = await run({ ...upgraded, osv: () => ['A-1', 'P-1'], records: { 'A-1': { id: 'A-1', ...high, aliases: ['CVE-1'] }, 'P-1': { id: 'P-1', aliases: ['CVE-1'], affected: affected([{ fixed: '4.17.21' }]) } } });
@@ -247,6 +247,8 @@ test('versions are put in the order of their ecosystem', () => {
   for (const [ecosystem, ...order] of [
     ['npm', '1.0.0-1', '1.0.0-alpha', '1.0.0-alpha.1', '1.0.0-alpha.beta', '1.0.0-beta.2', '1.0.0-beta.11', '1.0.0-post.1', '1.0.0-rc.1', '1.0.0', '1.0.9', '1.0.21', '2.0.0'],
     ['npm', '1.0.0-alpha0', '1.0.0-alpha10', '1.0.0-alpha9', '1.0.0'],
+    ['npm', '1.0.0-A', '1.0.0-B', '1.0.0-a', '1.0.0'],
+    ['RubyGems', '1.0.a.b', '1.0.a', '1.0.a.1', '1.0'],
     ['RubyGems', '1.0.0.alpha9', '1.0.0.alpha10', '1.0.0.rc1', '1.0.0'],
     ['Go', '0.0.0-20210101000000-abcdef', '0.0.0-20220101000000-012345', '0.1.0'],
     ['PyPI', '2.0.dev1', '2.0a1', '2.0b1', '2.0rc1', '2.0', '2.0-1', '2.0.post2', '2.0.1', '1!1.0'],
@@ -263,4 +265,14 @@ test('versions are put in the order of their ecosystem', () => {
   assert.equal(advice('npm', '1.0.0-alpha', ['1.0.0'], ['1.0.0-post.1']), 'Upgrade x to 1.0.0 or later.');
   assert.match(advice('PyPI', '3.0', ['2.0.1']), /^Fixed versions listed: 2\.0\.1\./);
   assert.match(advice('PyPI', '3.0', []), /^No fixed version is listed/);
+});
+
+test('the advice never names a version that one of them still affects', () => {
+  const pkg = { ecosystem: 'npm', name: 'x', version: '1.2.8' };
+  const advice = (...lists) => dependencyFinding('a', 1, pkg, lists.map((events, i) => readOsvVuln({ id: `A-${i}`, affected: [{ package: { name: 'x' }, ranges: [{ type: 'SEMVER', events }] }] }, pkg))).suggestedFix;
+  const twoLines = [{ introduced: '2.0.0' }, { fixed: '2.0.5' }, { introduced: '0' }, { fixed: '1.2.9' }]; // events can come in any order
+  assert.equal(advice(twoLines), 'Upgrade x to 1.2.9.', 'not "or later": 2.0.0 is affected');
+  assert.equal(advice(twoLines, [{ introduced: '0' }, { fixed: '2.0.3' }]), 'Upgrade x to 2.0.5 or later.', '2.0.3 still has the first one');
+  assert.equal(advice([{ introduced: '0' }, { fixed: '1.3.0' }, { introduced: '1.4.0' }], [{ introduced: '0' }, { fixed: '1.5.0' }]), 'Fixed versions listed: 1.3.0, 1.5.0. Check which one is right for you.');
+  assert.equal(advice([{ introduced: '0' }, { fixed: '1.3.0' }], [{ introduced: '0' }, { last_affected: '1.2.8' }]), 'Upgrade x to 1.3.0 or later. 1 of them has no fixed version listed.');
 });
