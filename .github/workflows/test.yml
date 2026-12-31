@@ -1,0 +1,18 @@
+# Free on a public repository. Runs the tests, then the check itself on this pull request.
+name: Test
+on: pull_request
+permissions:
+  contents: read
+  pull-requests: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm test
+      - uses: ./

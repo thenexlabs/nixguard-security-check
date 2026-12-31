@@ -1,0 +1,52 @@
+// The action's start: reads the inputs and the event, runs the checks and reports.
+import { appendFileSync, readFileSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
+import { GithubError, readPullRequest } from './github.js';
+import { annotation, error, fails, LEVELS, summary, warning,             } from './report.js';
+import { scanPullRequest } from './run.js';
+
+const list = (value                    ) => (value ?? '').split(/[\n,]/).map(v => v.trim()).filter(Boolean);
+const isFailOn = (value        )                  => value === 'never' || (LEVELS                     ).includes(value);
+
+/** A file, or a folder with everything under it. */
+export const isIgnored = (path        , ignored                   ) =>
+  ignored.some(item => { const clean = item.replace(/^\.?\//, '').replace(/\/+$/, ''); return clean !== '' && (path === clean || path.startsWith(`${clean}/`)); });
+
+/** Returns the exit code. */
+export async function main(env                   , print                        )                  {
+  const failOn = (env['INPUT_FAIL-ON'] || 'high').trim().toLowerCase();
+  if (!isFailOn(failOn)) { print(error('fail-on must be critical, high, medium, low or never.')); return 1; }
+  if ((env.GITHUB_SERVER_URL ?? 'https://github.com') !== 'https://github.com') { print(error('This check runs on github.com only.')); return 1; }
+  const token = env.INPUT_TOKEN?.trim();
+  if (!token) { print(error('No GitHub token. Leave the token input out to use the one GitHub makes for the job.')); return 1; }
+  let number         ;
+  try { number = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH ?? '', 'utf8'))?.pull_request?.number; } catch { /* no event file */ }
+  if (typeof number !== 'number' || !Number.isInteger(number) || number < 1) {
+    print(warning('Nothing was checked: this check reads pull requests. Start the workflow with "on: pull_request".'));
+    return 0;
+  }
+  const [owner = '', repo = ''] = (env.GITHUB_REPOSITORY ?? '').split('/');
+  const signal = AbortSignal.timeout(10 * 60_000);
+  try {
+    const pull = await readPullRequest(token, owner, repo, number, signal);
+    const ignored = list(env['INPUT_IGNORE-PATHS']);
+    const files = pull.files.filter(file => !isIgnored(file.path, ignored));
+    const result = await scanPullRequest(token, owner, repo, { ...pull, files }, { signal, ignoreAdvisories: new Set(list(env['INPUT_IGNORE-ADVISORIES'])) });
+    const skipped = pull.files.length - files.length;
+    if (skipped > 0) result.notes.push(`${skipped} changed ${skipped === 1 ? 'file is' : 'files are'} left out by ignore-paths.`);
+    if (pull.changedFiles > pull.files.length) result.notes.push(`GitHub lists only ${pull.files.length} of the ${pull.changedFiles} changed files, so the rest were not checked.`);
+    for (const finding of result.findings) print(annotation(finding, failOn));
+    for (const note of result.notes) print(warning(note));
+    if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, summary(result, failOn));
+    if (env.GITHUB_OUTPUT) appendFileSync(env.GITHUB_OUTPUT, `findings=${result.findings.length}\ncomplete=${result.notes.length === 0}\n`);
+    const stopped = result.findings.filter(f => fails(f.severity, failOn)).length;
+    print(`${result.findings.length} found, ${stopped} at or above "${failOn}".`);
+    return stopped > 0 ? 1 : 0;
+  } catch (cause) {
+    // A check that could not run must not look like one that passed.
+    print(error(cause instanceof GithubError ? cause.message : 'The check could not finish. Run it again.'));
+    return 1;
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) process.exitCode = await main(process.env, line => console.log(line));
