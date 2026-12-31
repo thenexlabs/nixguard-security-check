@@ -635,7 +635,9 @@ export function lineOf(text        , name        )         {
 }
 
 // --- OSV answers (https://google.github.io/osv.dev/api/) ---
-/** `severity` is null when the record does not say. `fixed`: the versions this package was fixed in. */
+/** Versions from `from` up to `fixed` (not in it), or up to `last` (in it), or every later one. */
+
+/** `severity` is null when the record does not say. `fixed`: the versions this package was fixed in. `ranges`: the affected ones. */
 
 export const OSV_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$/;
 
@@ -677,22 +679,65 @@ export function readOsvVuln(data         , pkg            )                 {
   const affected = (Array.isArray(data.affected) ? data.affected              : []).filter(isObj)
     .filter(part => isObj(part.package) && typeof part.package.name === 'string' && packageName(pkg.ecosystem, part.package.name) === name);
   const fixed = new Set        ();
+  const ranges          = [];
+  const read = (value         ) => { const version = clip(value, 64); return VERSION.test(version) ? version : ''; };
   for (const range of affected.flatMap(part => (Array.isArray(part.ranges) ? part.ranges              : []))) {
     if (!isObj(range) || range.type === 'GIT' || !Array.isArray(range.events)) continue; // GIT ranges name commits
-    for (const event of range.events) {
-      const version = isObj(event) ? clip(event.fixed, 64) : '';
-      if (version && VERSION.test(version)) fixed.add(version);
+    const events = (range.events             ).filter(isObj)
+      .map(event => ({ from: read(event.introduced), fixed: read(event.fixed), last: read(event.last_affected) })).filter(e => e.from || e.fixed || e.last);
+    const at = (e                         ) => e.from || e.fixed || e.last;
+    events.sort((a, b) => (a.from === '0' ? -1 : b.from === '0' ? 1 : compareVersions(pkg.ecosystem, at(a), at(b))));
+    let open                = null;
+    for (const event of events) {
+      if (event.from) { open ??= event.from; continue; }
+      if (event.fixed) fixed.add(event.fixed);
+      ranges.push({ from: open ?? '0', ...(event.fixed ? { fixed: event.fixed } : { last: event.last }) });
+      open = null;
     }
+    if (open !== null) ranges.push({ from: open });
   }
   const aliases = (Array.isArray(data.aliases) ? data.aliases              : []).filter((id)               => typeof id === 'string' && OSV_ID.test(id)).slice(0, 50);
-  return { id: data.id, aliases, summary: clip(data.summary, 300) || undefined, severity: severityOf(data, affected), fixed: [...fixed] };
+  return { id: data.id, aliases, summary: clip(data.summary, 300) || undefined, severity: severityOf(data, affected), fixed: [...fixed], ranges };
 }
 
-/** By the numbers in them: 4.17.9 is before 4.17.21. */
-export function compareVersions(a        , b        )         {
-  const numbers = (v        ) => v.replace(/^v/, '').split(/[.+_-]/).map(part => (/^\d+$/.test(part) ? Number(part) : -1));
-  const x = numbers(a), y = numbers(b);
-  for (let i = 0; i < Math.max(x.length, y.length); i++) { const d = (x[i] ?? 0) - (y[i] ?? 0); if (d) return d; }
+// PyPI, Maven and Packagist also have versions after a release (1.0.post1, 1.0-1). Everywhere else what follows the
+// numbers is a pre-release. Oldest first; a release itself is 0. A word that is not here is a pre-release, but in Maven it is after the release.
+const STAGED = new Set           (['PyPI', 'Maven', 'Packagist']);
+const STAGE                         = { dev: -9, a: -8, alpha: -8, b: -7, beta: -7, m: -6, milestone: -6, c: -5, cr: -5, pre: -5, preview: -5, rc: -5, final: 0, ga: 0, release: 0, sp: 1, p: 1, pl: 1, patch: 1, post: 1, r: 1, rev: 1 };
+const MAVEN                         = { alpha: -8, beta: -7, milestone: -6, cr: -5, rc: -5, snapshot: -1, final: 0, ga: 0, release: 0, sp: 1 };
+/** 4.17.9 is before 4.17.21, 1.0-beta.2 before 1.0-rc.1, and that before 1.0. Close to every ecosystem's own order. */
+export function compareVersions(ecosystem           , a        , b        )         {
+  const staged = STAGED.has(ecosystem), gems = ecosystem === 'RubyGems', semver = !staged && !gems;
+  const maven = ecosystem === 'Maven', words = maven ? MAVEN : STAGE;
+  // 1.0-1 is another way to write 1.0.post1, except in Maven, where a1, b1 and m1 are short for alpha1, beta1 and milestone1.
+  // In PyPI a word with no number has number 0: 1.0rc is 1.0rc0.
+  const split = (rest        ) => (maven
+    ? rest.replace(/(?<![a-z])[abm](?=\d)/g, letter => ({ a: 'alpha', b: 'beta' })[letter] ?? 'milestone')
+    : rest.replace(/^-(?=\d)/, 'post').replace(/[a-z]+(?![a-z]|[-_.]?\d)/g, word => (ecosystem === 'PyPI' ? `${word}0` : word)));
+  const read = (text        ) => {
+    const [, epoch = '0', numbers = '', rest] = /^v?(?:(\d+)!)?(\d+(?:\.\d+)*)?([^+]*)/.exec(semver && ecosystem !== 'NuGet' ? text : text.toLowerCase()) ;
+    // SemVer compares each part between dots whole and with its case, but NuGet ignores case (alpha10 is before alpha9); the others split words from numbers.
+    const parts = semver ? rest.match(/[A-Za-z\d][A-Za-z\d-]*/g) : (staged ? split(rest) : rest.replace(/-/g, '.pre.')).match(/\d+|[a-z]+/g);
+    return { numbers: [epoch, ...numbers.split('.')].map(Number), rest: parts ?? [] };
+  };
+  const x = read(a), y = read(b);
+  for (let i = 0; i < Math.max(x.numbers.length, y.numbers.length); i++) { const d = (x.numbers[i] ?? 0) - (y.numbers[i] ?? 0); if (d) return d; }
+  for (let i = 0; i < Math.max(x.rest.length, y.rest.length); i++) {
+    let [p, q] = [x.rest[i], y.rest[i]]                          ;
+    // RubyGems reads a missing part as 0 (and 1.0-1 as 1.0.pre.1). Maven does so next to a number.
+    if (gems || (maven && /^\d/.test(p ?? q ?? ''))) { p ??= '0'; q ??= '0'; }
+    const isNumber = [p, q].map(part => part !== undefined && /^\d+$/.test(part));
+    // Only the first part makes a pre-release: rc.1 is after rc. In SemVer a number is before a word; in RubyGems any word is before a number.
+    const stage = (part                    , number         ) => {
+      if (part === undefined) return 0;
+      if (number) return maven ? 3 : i || gems ? 0.5 : -10;
+      if (staged) return Object.hasOwn(words, part) ? words[part] : maven ? 2 : -5;
+      return i && semver ? 0.6 : -5;
+    };
+    const d = isNumber[0] && isNumber[1] ? Number(p) - Number(q) : stage(p, isNumber[0]) - stage(q, isNumber[1]);
+    if (d) return d;
+    if (p !== undefined && q !== undefined && !isNumber[0] && p !== q && !(staged && Object.hasOwn(words, p) && Object.hasOwn(words, q))) return p < q ? -1 : 1;
+  }
   return 0;
 }
 
@@ -705,21 +750,29 @@ export function dependencyFinding(file        , line        , pkg            , v
   for (const v of rated.sort((a, b) => RANK[a.severity] - RANK[b.severity] || a.id.localeCompare(b.id))) {
     const twin = sorted.find(o => same(o, v));
     if (!twin) sorted.push(v);
-    else if (twin.fixed.length === 0) twin.fixed = v.fixed;
+    else if (twin.fixed.length === 0) { twin.fixed = v.fixed; twin.ranges = v.ranges; }
   }
   const ids = sorted.slice(0, 5).map(v => v.id).join(', ') + (sorted.length > 5 ? ` and ${sorted.length - 5} more` : '');
   const count = sorted.length === 1 ? 'a known vulnerability' : `${sorted.length} known vulnerabilities`;
-  // For each one the first fix after this version, and of those the last: the version that is free of them all.
-  const fixes = sorted.map(v => v.fixed.filter(f => compareVersions(f, pkg.version) > 0).sort(compareVersions)[0]);
-  const known = fixes.filter(f => f !== undefined).sort(compareVersions);
-  const open = fixes.length - known.length;
+  // The first version that fixes one of them and that none of them affects. A fix on one release line can be affected on another.
+  const order = (a        , b        ) => compareVersions(pkg.ecosystem, a, b);
+  const later = (v         ) => v.fixed.filter(f => order(f, pkg.version) > 0).sort(order);
+  const fixable = sorted.filter(v => later(v).length > 0);
+  const open = sorted.length - fixable.length;
+  const affects = (v         , version        ) => (v.ranges?.length
+    ? v.ranges.some(r => (r.from === '0' || order(version, r.from) >= 0) && (r.fixed ? order(version, r.fixed) < 0 : !r.last || order(version, r.last) <= 0))
+    : order(version, later(v)[0]) < 0);
+  const upgrade = fixable.flatMap(later).sort(order).find(version => !fixable.some(v => affects(v, version)));
+  const always = upgrade !== undefined && !fixable.some(v => v.ranges?.some(r => r.from !== '0' && order(r.from, upgrade) > 0));
+  const listed = [...new Set(sorted.flatMap(v => v.fixed))].slice(0, 5);
   const malware = sorted.some(v => /^MAL-/.test(v.id));
   return {
     file, line, severity: sorted[0]?.severity ?? 'high', category: 'dependency', source: 'scan',
     title: malware ? `${pkg.name} ${pkg.version} is reported as malicious` : `${pkg.name} ${pkg.version} has ${count}`,
     why: `${sorted[0]?.summary ? `${sorted[0].summary.replace(/\.$/, '')}. ` : ''}This pull request adds ${pkg.name} ${pkg.version} (${pkg.ecosystem}). Advisories: ${ids}.`,
     suggestedFix: malware ? `Remove ${pkg.name} now. If it was installed anywhere, replace the keys on that computer.`
-      : known.length ? `Upgrade ${pkg.name} to ${known[known.length - 1]} or later.${open ? ` ${open} of them ${open === 1 ? 'has' : 'have'} no fixed version listed.` : ''}`
-        : `No later fixed version is listed. Consider removing or replacing ${pkg.name}.`,
+      : upgrade ? `Upgrade ${pkg.name} to ${upgrade}${always ? ' or later' : ''}.${open ? ` ${open} of them ${open === 1 ? 'has' : 'have'} no fixed version listed.` : ''}`
+        : listed.length ? `Fixed versions listed: ${listed.join(', ')}. Check which one is right for you.`
+          : `No fixed version is listed. Consider removing or replacing ${pkg.name}.`,
   };
 }
