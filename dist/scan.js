@@ -697,14 +697,16 @@ export function compareVersions(ecosystem           , a        , b        )     
   const staged = STAGED.has(ecosystem);
   const read = (text        ) => {
     const [, epoch = '0', numbers = '', rest] = /^v?(?:(\d+)!)?(\d+(?:\.\d+)*)?([^+]*)/.exec(text.toLowerCase()) ;
+    // SemVer compares each part between dots whole (alpha10 is before alpha9); the others split words from numbers.
     // 1.0-1 is another way to write 1.0.post1.
-    return { numbers: [epoch, ...numbers.split('.')].map(Number), rest: (staged ? rest.replace(/^-(?=\d)/, 'post') : rest).match(/\d+|[a-z]+/g) ?? [] };
+    const parts = staged || ecosystem === 'RubyGems' ? (staged ? rest.replace(/^-(?=\d)/, 'post') : rest).match(/\d+|[a-z]+/g) : rest.match(/[a-z\d][a-z\d-]*/g);
+    return { numbers: [epoch, ...numbers.split('.')].map(Number), rest: parts ?? [] };
   };
   const x = read(a), y = read(b);
   for (let i = 0; i < Math.max(x.numbers.length, y.numbers.length); i++) { const d = (x.numbers[i] ?? 0) - (y.numbers[i] ?? 0); if (d) return d; }
   for (let i = 0; i < Math.max(x.rest.length, y.rest.length); i++) {
     const [p, q] = [x.rest[i], y.rest[i]];
-    const isNumber = [p, q].map(part => part !== undefined && /^\d/.test(part));
+    const isNumber = [p, q].map(part => part !== undefined && /^\d+$/.test(part));
     // Only the first part makes a pre-release: rc.1 is after rc. In SemVer a number is before a word.
     const stage = (part                    , number         ) => {
       if (part === undefined) return 0;

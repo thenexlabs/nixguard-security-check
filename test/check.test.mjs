@@ -246,6 +246,8 @@ test('an entry that cannot be looked up is named by its line, so a password in i
 test('versions are put in the order of their ecosystem', () => {
   for (const [ecosystem, ...order] of [
     ['npm', '1.0.0-1', '1.0.0-alpha', '1.0.0-alpha.1', '1.0.0-alpha.beta', '1.0.0-beta.2', '1.0.0-beta.11', '1.0.0-post.1', '1.0.0-rc.1', '1.0.0', '1.0.9', '1.0.21', '2.0.0'],
+    ['npm', '1.0.0-alpha0', '1.0.0-alpha10', '1.0.0-alpha9', '1.0.0'],
+    ['RubyGems', '1.0.0.alpha9', '1.0.0.alpha10', '1.0.0.rc1', '1.0.0'],
     ['Go', '0.0.0-20210101000000-abcdef', '0.0.0-20220101000000-012345', '0.1.0'],
     ['PyPI', '2.0.dev1', '2.0a1', '2.0b1', '2.0rc1', '2.0', '2.0-1', '2.0.post2', '2.0.1', '1!1.0'],
     ['Maven', '1.0-beta1', '1.0-rc1', '1.0', '1.0-1', '1.1'],
