@@ -243,14 +243,22 @@ test('an entry that cannot be looked up is named by its line, so a password in i
   assert.ok(!result.calls.some(call => String(call.body).includes(password)));
 });
 
-test('versions are put in order, with what comes before and after a release', () => {
-  for (const order of [['4.17.9', '4.17.21', '5.0'], ['1.2.3', '1.2.3.post1', '1.2.4'], ['1.0.0-alpha', '1.0.0-beta.2', '1.0.0-rc.1', '1.0.0-rc.2', '1.0.0', '1.0.1'],
-    ['2.0.dev1', '2.0a1', '2.0b1', '2.0rc1', '2.0', '1!1.0'], ['0.0.0-20210101000000-abcdef', '0.0.0-20220101000000-012345', '0.1.0']]) {
-    for (let i = 0; i + 1 < order.length; i++) assert.ok(compareVersions(order[i], order[i + 1]) < 0 && compareVersions(order[i + 1], order[i]) > 0, `${order[i]} is before ${order[i + 1]}`);
+test('versions are put in the order of their ecosystem', () => {
+  for (const [ecosystem, ...order] of [
+    ['npm', '1.0.0-1', '1.0.0-alpha', '1.0.0-alpha.1', '1.0.0-alpha.beta', '1.0.0-beta.2', '1.0.0-beta.11', '1.0.0-post.1', '1.0.0-rc.1', '1.0.0', '1.0.9', '1.0.21', '2.0.0'],
+    ['Go', '0.0.0-20210101000000-abcdef', '0.0.0-20220101000000-012345', '0.1.0'],
+    ['PyPI', '2.0.dev1', '2.0a1', '2.0b1', '2.0rc1', '2.0', '2.0-1', '2.0.post2', '2.0.1', '1!1.0'],
+    ['Maven', '1.0-beta1', '1.0-rc1', '1.0', '1.0-1', '1.1'],
+    ['Packagist', '1.0.0-beta1', '1.0.0-RC1', '1.0.0', '1.0.0-p1', '1.0.1'],
+  ]) {
+    for (let i = 0; i + 1 < order.length; i++) assert.ok(compareVersions(ecosystem, order[i], order[i + 1]) < 0 && compareVersions(ecosystem, order[i + 1], order[i]) > 0, `${ecosystem}: ${order[i]} is before ${order[i + 1]}`);
   }
-  assert.equal(compareVersions('v1.0', '1.0.0+build'), 0);
-  const advice = (version, fixed) => dependencyFinding('a', 1, { ecosystem: 'PyPI', name: 'x', version }, [{ id: 'A-1', aliases: [], severity: 'high', fixed }]).suggestedFix;
-  assert.equal(advice('1.2.3', ['1.2.3.post1']), 'Upgrade x to 1.2.3.post1 or later.');
-  assert.match(advice('3.0', ['2.0.1']), /^Fixed versions listed: 2\.0\.1\./);
-  assert.match(advice('3.0', []), /^No fixed version is listed/);
+  assert.equal(compareVersions('Go', 'v1.0', '1.0.0+build'), 0);
+  assert.equal(compareVersions('PyPI', '1.0-1', '1.0.post1'), 0);
+  assert.equal(compareVersions('Maven', '1.0.final', '1.0'), 0);
+  const advice = (ecosystem, version, ...fixed) => dependencyFinding('a', 1, { ecosystem, name: 'x', version }, fixed.map((f, i) => ({ id: `A-${i}`, aliases: [], severity: 'high', fixed: f }))).suggestedFix;
+  assert.equal(advice('PyPI', '1.2.3', ['1.2.3.post1']), 'Upgrade x to 1.2.3.post1 or later.');
+  assert.equal(advice('npm', '1.0.0-alpha', ['1.0.0'], ['1.0.0-post.1']), 'Upgrade x to 1.0.0 or later.');
+  assert.match(advice('PyPI', '3.0', ['2.0.1']), /^Fixed versions listed: 2\.0\.1\./);
+  assert.match(advice('PyPI', '3.0', []), /^No fixed version is listed/);
 });

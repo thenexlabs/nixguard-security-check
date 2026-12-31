@@ -688,24 +688,33 @@ export function readOsvVuln(data: unknown, pkg: Dependency): OsvVuln | null {
   return { id: data.id, aliases, summary: clip(data.summary, 300) || undefined, severity: severityOf(data, affected), fixed: [...fixed] };
 }
 
-// Before a release, oldest first; a release itself is 0; after it, 1. A word that is not here is a pre-release.
+// PyPI, Maven and Packagist also have versions after a release (1.0.post1, 1.0-1). Everywhere else what follows the
+// numbers is a pre-release. Oldest first; a release itself is 0. A word that is not here is a pre-release.
+const STAGED = new Set<Ecosystem>(['PyPI', 'Maven', 'Packagist']);
 const STAGE: Record<string, number> = { dev: -9, a: -8, alpha: -8, b: -7, beta: -7, m: -6, milestone: -6, c: -5, cr: -5, pre: -5, preview: -5, rc: -5, final: 0, ga: 0, release: 0, sp: 1, p: 1, pl: 1, patch: 1, post: 1, r: 1, rev: 1 };
-/** 4.17.9 is before 4.17.21, 1.0-beta.2 before 1.0-rc.1, that before 1.0, and that before 1.0.post1. Close to every ecosystem's own order. */
-export function compareVersions(a: string, b: string): number {
+/** 4.17.9 is before 4.17.21, 1.0-beta.2 before 1.0-rc.1, and that before 1.0. Close to every ecosystem's own order. */
+export function compareVersions(ecosystem: Ecosystem, a: string, b: string): number {
+  const staged = STAGED.has(ecosystem);
   const read = (text: string) => {
     const [, epoch = '0', numbers = '', rest] = /^v?(?:(\d+)!)?(\d+(?:\.\d+)*)?([^+]*)/.exec(text.toLowerCase())!;
-    return { numbers: [epoch, ...numbers.split('.')].map(Number), rest: rest.match(/\d+|[a-z]+/g) ?? [] };
+    // 1.0-1 is another way to write 1.0.post1.
+    return { numbers: [epoch, ...numbers.split('.')].map(Number), rest: (staged ? rest.replace(/^-(?=\d)/, 'post') : rest).match(/\d+|[a-z]+/g) ?? [] };
   };
   const x = read(a), y = read(b);
   for (let i = 0; i < Math.max(x.numbers.length, y.numbers.length); i++) { const d = (x.numbers[i] ?? 0) - (y.numbers[i] ?? 0); if (d) return d; }
   for (let i = 0; i < Math.max(x.rest.length, y.rest.length); i++) {
     const [p, q] = [x.rest[i], y.rest[i]];
     const isNumber = [p, q].map(part => part !== undefined && /^\d/.test(part));
-    // 1.0-1 is before 1.0, but rc.1 is after rc.
-    const stage = (part: string | undefined, number: boolean) => (part === undefined ? 0 : number ? (i ? 0.5 : -10) : Object.hasOwn(STAGE, part) ? STAGE[part] : -5);
+    // Only the first part makes a pre-release: rc.1 is after rc. In SemVer a number is before a word.
+    const stage = (part: string | undefined, number: boolean) => {
+      if (part === undefined) return 0;
+      if (number) return i ? 0.5 : -10;
+      if (staged) return Object.hasOwn(STAGE, part) ? STAGE[part] : -5;
+      return i ? 0.6 : -5;
+    };
     const d = isNumber[0] && isNumber[1] ? Number(p) - Number(q) : stage(p, isNumber[0]) - stage(q, isNumber[1]);
     if (d) return d;
-    if (p !== undefined && q !== undefined && !isNumber[0] && !Object.hasOwn(STAGE, p) && p !== q) return p < q ? -1 : 1;
+    if (p !== undefined && q !== undefined && !isNumber[0] && p !== q && !(staged && Object.hasOwn(STAGE, p) && Object.hasOwn(STAGE, q))) return p < q ? -1 : 1;
   }
   return 0;
 }
@@ -724,8 +733,9 @@ export function dependencyFinding(file: string, line: number, pkg: Dependency, v
   const ids = sorted.slice(0, 5).map(v => v.id).join(', ') + (sorted.length > 5 ? ` and ${sorted.length - 5} more` : '');
   const count = sorted.length === 1 ? 'a known vulnerability' : `${sorted.length} known vulnerabilities`;
   // For each one the first fix after this version, and of those the last: the version that is free of them all.
-  const fixes = sorted.map(v => v.fixed.filter(f => compareVersions(f, pkg.version) > 0).sort(compareVersions)[0]);
-  const known = fixes.filter(f => f !== undefined).sort(compareVersions);
+  const order = (a: string, b: string) => compareVersions(pkg.ecosystem, a, b);
+  const fixes = sorted.map(v => v.fixed.filter(f => order(f, pkg.version) > 0).sort(order)[0]);
+  const known = fixes.filter(f => f !== undefined).sort(order);
   const open = fixes.length - known.length;
   const listed = [...new Set(sorted.flatMap(v => v.fixed))].slice(0, 5);
   const malware = sorted.some(v => /^MAL-/.test(v.id));
