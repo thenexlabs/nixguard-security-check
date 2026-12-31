@@ -255,6 +255,7 @@ test('versions are put in the order of their ecosystem', () => {
     ['PyPI', '2.0.dev1', '2.0a1', '2.0b1', '2.0rc1', '2.0', '2.0-1', '2.0.post2', '2.0.1', '1!1.0'],
     ['PyPI', '1.0rc0.dev1', '1.0rc', '1.0rc1', '1.0'],
     ['Maven', '1.0-beta1', '1.0-m2', '1.0-rc1-SNAPSHOT', '1.0-rc1', '1.0-SNAPSHOT', '1.0', '1.0-sp1', '1.0-foo', '1.0-1', '1.0.1', '1.1'],
+    ['Maven', '1.0-alpha-0-alpha', '1.0-alpha-0-beta', '1.0-alpha', '1.0-alpha-1'],
     ['Maven', '31.1', '31.1-android', '31.1-jre', '32.0-android'],
     ['Packagist', '1.0.0-beta1', '1.0.0-RC1', '1.0.0', '1.0.0-p1', '1.0.1'],
   ]) {
