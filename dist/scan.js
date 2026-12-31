@@ -51,7 +51,7 @@ export function addedLines(patch        )                                   {
 const secretFinding = (file        , line        , name        , severity          )              => ({
   file, line, severity, category: 'secrets', source: 'scan',
   title: `${name} is added to the code`,
-  why: `This line adds what looks like ${name.replace(/^An? /, 'a ').toLowerCase()}. Anyone who can read the repository, or its history, can use it. NixGuard does not store the value.`,
+  why: `This line adds what looks like ${name[0].toLowerCase()}${name.slice(1)}. Anyone who can read the repository, or its history, can use it. NixGuard does not store the value.`,
   suggestedFix: 'Revoke or rotate it now, then load it from a secret store or an environment variable. Deleting the line does not remove it from git history.',
 });
 
@@ -698,7 +698,12 @@ export function dependencyFinding(file        , line        , pkg            , v
   // Two databases often describe one vulnerability: the one that says how serious it is speaks for both.
   const same = (a         , b         ) => a.aliases.includes(b.id) || b.aliases.includes(a.id) || a.aliases.some(id => b.aliases.includes(id));
   const rated = vulns.map(v => ({ ...v, severity: v.severity ?? vulns.find(o => o.severity && same(o, v))?.severity ?? 'high'             }));
-  const sorted = rated.sort((a, b) => RANK[a.severity] - RANK[b.severity] || a.id.localeCompare(b.id));
+  const sorted               = [];
+  for (const v of rated.sort((a, b) => RANK[a.severity] - RANK[b.severity] || a.id.localeCompare(b.id))) {
+    const twin = sorted.find(o => same(o, v));
+    if (!twin) sorted.push(v);
+    else if (twin.fixed.length === 0) twin.fixed = v.fixed;
+  }
   const ids = sorted.slice(0, 5).map(v => v.id).join(', ') + (sorted.length > 5 ? ` and ${sorted.length - 5} more` : '');
   const count = sorted.length === 1 ? 'a known vulnerability' : `${sorted.length} known vulnerabilities`;
   // For each one the first fix after this version, and of those the last: the version that is free of them all.

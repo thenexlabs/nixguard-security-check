@@ -205,7 +205,10 @@ test('the advice names one version that is free of all of them', async () => {
   const affected = events => [{ package: { name: 'lodash' }, ranges: [{ type: 'GIT', events: [{ fixed: 'abcdef0123' }] }, { type: 'SEMVER', events }] }];
   const high = { database_specific: { severity: 'HIGH' } };
   const r = await run({ ...upgraded, osv: () => ['A-1', 'B-1'], records: { 'A-1': { id: 'A-1', ...high, affected: affected([{ fixed: '3.0.1' }, { fixed: '4.17.21' }]) }, 'B-1': { id: 'B-1', ...high, affected: affected([{ fixed: '4.17.23' }, { fixed: '5.0.0' }]) } } });
+  assert.match(r.printed, /has 2 known vulnerabilities/);
   assert.match(r.printed, /Upgrade lodash to 4\.17\.23 or later\./);
+  const twins = await run({ ...upgraded, osv: () => ['A-1', 'P-1'], records: { 'A-1': { id: 'A-1', ...high, aliases: ['CVE-1'] }, 'P-1': { id: 'P-1', aliases: ['CVE-1'], affected: affected([{ fixed: '4.17.21' }]) } } });
+  assert.match(twins.printed, /has a known vulnerability.*Upgrade lodash to 4\.17\.21 or later\./, 'one vulnerability in two databases is one');
   assert.equal((await run({ ...upgraded, osv: () => ['A-1'], records: { 'A-1': { id: 'A-1', ...high, aliases: ['CVE-1'] } }, inputs: { 'INPUT_IGNORE-ADVISORIES': 'cve-1' } })).code, 0);
 });
 
@@ -216,9 +219,9 @@ test('keys by their right names, and what only looks like one', () => {
   assert.equal(name(`x = "sk-proj-${mixed}"`), 'An OpenAI API key');
   assert.equal(name('-----BEGIN PGP PRIVATE KEY ' + 'BLOCK-----'), 'A private key');
   assert.equal(name('url: postgres://postgres:postgres@localhost:5432/test'), undefined);
-  assert.equal(name('url: postgres://app:hunter2x@db.example.net/test'), 'A database URL with a password');
+  assert.equal(name('url: postgres://app:' + 'hunter2x@db.example.net/test'), 'A database URL with a password');
   assert.equal(name('SLACK=xoxb-your-bot-token'), undefined);
-  assert.equal(name('SLACK=xoxb-123456789012-' + mixed), 'A Slack token');
+  assert.equal(name('SLACK=xoxb-' + '123456789012-' + mixed), 'A Slack token');
   assert.equal(name('class="sk-some-very-long-kebab-case-class-name-that-goes-on-and-on"'), undefined);
 });
 
