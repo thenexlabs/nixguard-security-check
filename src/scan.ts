@@ -202,7 +202,10 @@ function requirementsTxt(text: string, miss: Miss) {
   const out: { name: string; version: string }[] = [];
   for (const raw of text.replace(/\\\r?\n/g, ' ').split('\n')) {
     const line = raw.replace(/(?:^|\s)#.*$/, '').trim();
-    if (!line || line.startsWith('-')) continue; // options, and files named by -r that are read on their own
+    const included = /^(?:-r|--requirement)[\s=]*(\S+)/.exec(line);
+    // An included file with a name this check knows is read when it changes. Any other is not.
+    if (included && !isDependencyFile(included[1])) miss(line.slice(0, 200));
+    if (!line || line.startsWith('-')) continue;
     const spec = /^([A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:\[[^\]]*\])?\s*\(?([^;@]*?)\)?\s*(?:;.*|\s--.*)?$/.exec(line);
     const pin = spec?.[2].split(',').map(part => /^\s*===?\s*([^\s*]+)\s*$/.exec(part)?.[1]).find(Boolean);
     if (spec && pin) out.push({ name: spec[1], version: pin });

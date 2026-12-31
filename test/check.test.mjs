@@ -182,7 +182,7 @@ test('lock files written another way are read, and what names no exact version i
   assert.deepEqual(names('Cargo.lock', '[[package]] # x\nname = "a"\nversion = "1.0.0"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\n\n[[package]]\nname = "own"\nversion = "0.1.0"\n'), [['a@1.0.0'], 0]);
   assert.deepEqual(names('pnpm-lock.yaml', "lockfileVersion: '9.0'\n\n\"packages\":\n\n    '@a/b@1.0.0':\n        resolution: {integrity: x}\n\n    lodash@4.17.0: {}\n"), [['@a/b@1.0.0', 'lodash@4.17.0'], 0]);
   assert.deepEqual(names('yarn.lock', '<html>not a lock'), [[], 1]);
-  assert.deepEqual(names('requirements.txt', '# c\n-r base.txt\ndjango \\\n  ==2.0 \\\n  --hash=sha256:aa\njinja2>=2,==2.0\nuvicorn[standard]==0.1 ; python_version > "3"\nflask>=0.1,<0.5\nrequests\nx==1.*\nepoch==1!2.0\n'), [['django@2.0', 'jinja2@2.0', 'uvicorn@0.1', 'epoch@1!2.0'], 3]);
+  assert.deepEqual(names('requirements.txt', '# c\n-r requirements-base.txt\n-r base.txt\n--index-url https://pypi.org/simple\ndjango \\\n  ==2.0 \\\n  --hash=sha256:aa\njinja2>=2,==2.0\nuvicorn[standard]==0.1 ; python_version > "3"\nflask>=0.1,<0.5\nrequests\nx==1.*\nepoch==1!2.0\n'), [['django@2.0', 'jinja2@2.0', 'uvicorn@0.1', 'epoch@1!2.0'], 4]);
   const r = await run({ files: [{ filename: 'requirements.txt', status: 'modified', additions: 1, deletions: 0, patch: '@@ -1 +1,2 @@\n+x' }], contents: readAt('requirements.txt', 'old>=1\n', 'old>=1\nflask>=0.1\n') });
   assert.match(r.printed, /::warning::requirements\.txt: 1 added entry names no exact version .*flask/);
 });
@@ -216,7 +216,7 @@ test('keys by their right names, and what only looks like one', () => {
   const name = text => secretOnLine('a.js', text)?.name;
   const mixed = 'aB3'.repeat(16);
   assert.equal(name(`x = "sk-ant-api03-${mixed}"`), 'An Anthropic API key');
-  assert.equal(name(`x = "sk-proj-${mixed}"`), 'An OpenAI API key');
+  assert.equal(name(`x = "sk-${'proj-'}${mixed}"`), 'An OpenAI API key');
   assert.equal(name('-----BEGIN PGP PRIVATE KEY ' + 'BLOCK-----'), 'A private key');
   assert.equal(name('url: postgres://postgres:postgres@localhost:5432/test'), undefined);
   assert.equal(name('url: postgres://app:' + 'hunter2x@db.example.net/test'), 'A database URL with a password');
