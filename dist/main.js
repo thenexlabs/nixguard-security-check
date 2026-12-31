@@ -1,6 +1,5 @@
-// The action's start: reads the inputs and the event, runs the checks and reports.
+// Reads the inputs and the event, runs the checks and reports.
 import { appendFileSync, readFileSync } from 'node:fs';
-import { pathToFileURL } from 'node:url';
 import { GithubError, readPullRequest } from './github.js';
 import { annotation, error, fails, LEVELS, summary, warning,             } from './report.js';
 import { scanPullRequest } from './run.js';
@@ -31,22 +30,24 @@ export async function main(env                   , print                        
     const pull = await readPullRequest(token, owner, repo, number, signal);
     const ignored = list(env['INPUT_IGNORE-PATHS']);
     const files = pull.files.filter(file => !isIgnored(file.path, ignored));
-    const result = await scanPullRequest(token, owner, repo, { ...pull, files }, { signal, ignoreAdvisories: new Set(list(env['INPUT_IGNORE-ADVISORIES'])) });
+    const result = await scanPullRequest(token, owner, repo, { ...pull, files }, { signal, ignoreAdvisories: list(env['INPUT_IGNORE-ADVISORIES']) });
+    const stopIfIncomplete = env['INPUT_FAIL-IF-INCOMPLETE']?.trim().toLowerCase() === 'true';
     const skipped = pull.files.length - files.length;
-    if (skipped > 0) result.notes.push(`${skipped} changed ${skipped === 1 ? 'file is' : 'files are'} left out by ignore-paths.`);
     if (pull.changedFiles > pull.files.length) result.notes.push(`GitHub lists only ${pull.files.length} of the ${pull.changedFiles} changed files, so the rest were not checked.`);
-    for (const finding of result.findings) print(annotation(finding, failOn));
-    for (const note of result.notes) print(warning(note));
-    if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, summary(result, failOn));
-    if (env.GITHUB_OUTPUT) appendFileSync(env.GITHUB_OUTPUT, `findings=${result.findings.length}\ncomplete=${result.notes.length === 0}\n`);
+    const complete = result.notes.length === 0;
+    // GitHub shows the first ten errors and ten warnings of a step on the pull request, so what was not checked goes first.
+    for (const note of result.notes.slice(0, 5)) print(warning(note));
+    for (const finding of result.findings.slice(0, 100)) print(annotation(finding, failOn));
+    if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, summary(result, failOn, skipped));
+    if (env.GITHUB_OUTPUT) appendFileSync(env.GITHUB_OUTPUT, `findings=${result.findings.length}\ncomplete=${complete}\n`);
     const stopped = result.findings.filter(f => fails(f.severity, failOn)).length;
     print(`${result.findings.length} found, ${stopped} at or above "${failOn}".`);
-    return stopped > 0 ? 1 : 0;
+    if (complete || !stopIfIncomplete) return stopped > 0 ? 1 : 0;
+    print(error('Some things could not be checked, and fail-if-incomplete is on. The summary lists them.'));
+    return 1;
   } catch (cause) {
     // A check that could not run must not look like one that passed.
     print(error(cause instanceof GithubError ? cause.message : 'The check could not finish. Run it again.'));
     return 1;
   }
 }
-
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) process.exitCode = await main(process.env, line => console.log(line));

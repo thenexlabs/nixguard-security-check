@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, test } from 'node:test';
 import { isIgnored, main } from '../dist/main.js';
 import { annotation, plain } from '../dist/report.js';
+import { cvss3, parseDependencies, secretOnLine } from '../dist/scan.js';
 
 const HEAD = 'a'.repeat(40), TIP = 'b'.repeat(40), START = 'c'.repeat(40);
 const KEY = 'AKIA' + 'ABCDEFGHIJKLMNOP'; // made up, and put together here so that no scanner reads it as one
@@ -13,14 +15,20 @@ const realFetch = globalThis.fetch;
 afterEach(() => { globalThis.fetch = realFetch; });
 
 /** Runs the action on a made-up pull request. `osv`: the advisories for each package asked about, or null for "down". */
-async function run({ files = [], contents = {}, inputs = {}, osv = () => [], event = { pull_request: { number: 7 } }, pull = {}, status = 200 }) {
+async function run({ files = [], contents = {}, inputs = {}, osv = () => [], records = {}, page, event = { pull_request: { number: 7 } }, pull = {}, status = 200 }) {
   const calls = [];
   globalThis.fetch = async (url, init) => {
     const address = new URL(url);
     calls.push({ url: String(url), body: init?.body, auth: init?.headers?.Authorization });
     if (address.host === 'api.osv.dev') {
       if (osv === null) return new Response('', { status: 503 });
-      if (address.pathname === '/v1/querybatch') return Response.json({ results: JSON.parse(init.body).queries.map(q => ({ vulns: osv(q).map(id => ({ id })) })) });
+      if (address.pathname === '/v1/querybatch') {
+        const { queries } = JSON.parse(init.body);
+        if (queries.some(q => q.version === 'refuse')) return new Response('', { status: 400 });
+        return Response.json({ results: queries.map(q => (page && !q.page_token ? { next_page_token: 'more' } : { vulns: osv(q).map(id => ({ id })) })) });
+      }
+      const known = records[address.pathname.split('/').pop()];
+      if (known) return Response.json(known);
       return Response.json({ id: address.pathname.split('/').pop(), summary: 'Bad | [thing](https://evil.example)', database_specific: { severity: 'HIGH' }, affected: [{ package: { name: 'lodash' }, ranges: [{ events: [{ fixed: '4.17.21' }] }] }] });
     }
     assert.equal(address.host, 'api.github.com');
@@ -29,7 +37,7 @@ async function run({ files = [], contents = {}, inputs = {}, osv = () => [], eve
     if (address.pathname.includes('/compare/')) return Response.json({ merge_base_commit: { sha: START } });
     if (address.pathname.includes('/contents/')) {
       const text = contents[`${address.searchParams.get('ref')}:${decodeURIComponent(address.pathname.split('/contents/')[1])}`];
-      return text === undefined ? new Response('', { status: 404 }) : new Response(text);
+      return text === undefined ? new Response('', { status: 404 }) : new Response(text); // text or bytes
     }
     return Response.json({ head: { sha: HEAD }, base: { sha: TIP }, changed_files: files.length, ...pull });
   };
@@ -81,7 +89,8 @@ test('fail-on, ignore-advisories and ignore-paths', async () => {
   assert.equal((await run({ ...upgraded, osv, inputs: { 'INPUT_IGNORE-ADVISORIES': 'GHSA-aaaa-bbbb-cccc' } })).code, 0);
   const left = await run({ files: [added('demo/a.js', KEY)], inputs: { 'INPUT_IGNORE-PATHS': './demo/' } });
   assert.equal(left.code, 0);
-  assert.match(left.summary, /left out by ignore&#45;paths|left out by ignore-paths/);
+  assert.match(left.summary, /1 changed file is left out by the ignore-paths setting/);
+  assert.match(left.output, /complete=true/);
   assert.equal((await run({ inputs: { 'INPUT_FAIL-ON': 'hihg' } })).code, 1);
   assert.ok(!isIgnored('demos/a.js', ['demo']) && !isIgnored('a.js', ['/']));
 });
@@ -116,4 +125,108 @@ test('names and advisory text cannot add a command, a link or a row', async () =
   assert.doesNotMatch(plain('| [x](https://evil.example) <img> @someone'), /[|[\]()<>@]/);
   const r = await run({ ...upgraded, osv: () => ['GHSA-aaaa-bbbb-cccc'] });
   assert.doesNotMatch(r.summary, /evil\.example\)|\(https:\/\/evil/);
+});
+
+// What a review by someone else found, 2026-12-31: ways to pass that should not.
+const readAt = (path, before, after) => ({ [`${START}:${path}`]: before, [`${HEAD}:${path}`]: after });
+const noDiff = (path, status = 'modified', more = {}) => ({ filename: path, status, additions: 0, deletions: 0, ...more });
+
+test('many small findings do not hide a serious one', async () => {
+  const small = Array.from({ length: 300 }, (_, i) => `const k${i} = "sk_test_${'a1'.repeat(10)}";`);
+  const r = await run({ files: [added('a.js', ...small), added('z.js', KEY)] });
+  assert.equal(r.code, 1);
+  assert.match(r.printed, /::error file=z\.js/);
+  assert.match(r.output, /findings=301/);
+});
+
+test('a key in a file GitHub shows no diff for is found: a NUL byte, UTF-16, a binary name, a rename', async () => {
+  const line = `k="${KEY}"`;
+  for (const [file, contents] of [
+    [noDiff('c.js'), readAt('c.js', 'a', `/*\0*/ ${line}`)],
+    [noDiff('.env'), readAt('.env', 'a', Buffer.from(`\ufeff${line}\r\n`, 'utf16le'))],
+    [noDiff('c.pdf', 'added'), readAt('c.pdf', undefined, line)],
+    [noDiff('new.js', 'renamed', { previous_filename: 'old.js' }), { [`${START}:old.js`]: 'a', [`${HEAD}:new.js`]: line }],
+  ]) {
+    const r = await run({ files: [file], contents });
+    assert.equal(r.code, 1, file.filename);
+    assert.ok(!r.printed.includes(KEY));
+  }
+  const same = await run({ files: [noDiff('new.js', 'renamed', { previous_filename: 'old.js' })], contents: { [`${START}:old.js`]: line, [`${HEAD}:new.js`]: line } });
+  assert.equal(same.code, 0, 'a plain rename adds nothing');
+});
+
+test('how serious: malware, CVSS, no rating, a rated twin, and a notice', async () => {
+  const code = async records => (await run({ ...upgraded, osv: () => Object.keys(records), records })).code;
+  const affected = [{ package: { name: 'lodash' } }];
+  assert.equal(await code({ 'MAL-2024-1': { id: 'MAL-2024-1', affected } }), 1);
+  assert.equal(await code({ 'X-1': { id: 'X-1', affected, severity: [{ type: 'CVSS_V3', score: 'CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H' }] } }), 1);
+  assert.equal(await code({ 'X-1': { id: 'X-1', affected, severity: [{ type: 'CVSS_V3', score: 'CVSS:3.1/AV:L/AC:H/PR:H/UI:R/S:U/C:L/I:N/A:N' }] } }), 0);
+  assert.equal(await code({ 'X-1': { id: 'X-1', affected } }), 1);
+  assert.equal(await code({ 'X-1': { id: 'X-1', affected, aliases: ['Y-1'] }, 'Y-1': { id: 'Y-1', affected, database_specific: { severity: 'LOW' } } }), 0);
+  assert.equal(await code({ 'X-1': { id: 'X-1', affected: [{ package: { name: 'lodash' }, database_specific: { informational: 'unmaintained' } }] } }), 0);
+  assert.deepEqual(['AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H', 'AV:N/AC:L/PR:N/UI:R/S:C/C:L/I:L/A:N', 'AV:N/AC:L/PR:L/UI:N/S:C/C:H/I:H/A:H', 'AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:N'].map(v => cvss3(`CVSS:3.1/${v}`)), [9.8, 6.1, 9.9, 0]);
+});
+
+test('a package under another name is looked up as what it is', () => {
+  const names = (path, text) => parseDependencies(path, text).map(p => `${p.name}@${p.version}`);
+  assert.deepEqual(names('package-lock.json', '{"packages":{"node_modules/safe":{"name":"lodash","version":"4.17.0"}}}'), ['lodash@4.17.0']);
+  assert.deepEqual(names('package-lock.json', '{"dependencies":{"safe":{"version":"npm:lodash@4.17.0"}}}'), ['lodash@4.17.0']);
+  assert.deepEqual(names('yarn.lock', '"safe@npm:lodash@4.17.0":\n  version "4.17.0"\n\n"@a/b@^1.0.0", "@a/b@^1.1.0":\n  version "1.1.0"\n'), ['lodash@4.17.0', '@a/b@1.1.0']);
+  assert.deepEqual(names('yarn.lock', '__metadata:\n  version: 8\n\n"safe@npm:lodash@^4.17.0":\n  version: 4.17.0\n  resolution: "lodash@npm:4.17.0"\n\n"app@workspace:.":\n  version: 0.0.0-use.local\n  resolution: "app@workspace:."\n'), ['lodash@4.17.0']);
+  assert.deepEqual(names('go.mod', 'module m\nrequire (\n\ta.com/b v1.0.0\n\ta.com/c v1.0.0 // indirect\n\ta.com/d v2.0.0+incompatible\n)\nreplace a.com/b => github.com/gin-gonic/gin v1.6.0\nreplace a.com/c => ../c\n'), ['github.com/gin-gonic/gin@1.6.0', 'a.com/d@2.0.0']);
+});
+
+test('lock files written another way are read, and what names no exact version is said', async () => {
+  const names = (path, text) => { const missed = []; return [parseDependencies(path, text, m => missed.push(m)).map(p => `${p.name}@${p.version}`), missed.length]; };
+  assert.deepEqual(names('poetry.lock', "[[package]] # x\nname = 'django'\nversion = '2.0'\n"), [['django@2.0'], 0]);
+  assert.deepEqual(names('Cargo.lock', '[[package]] # x\nname = "a"\nversion = "1.0.0"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\n\n[[package]]\nname = "own"\nversion = "0.1.0"\n'), [['a@1.0.0'], 0]);
+  assert.deepEqual(names('pnpm-lock.yaml', "lockfileVersion: '9.0'\n\n\"packages\":\n\n    '@a/b@1.0.0':\n        resolution: {integrity: x}\n\n    lodash@4.17.0: {}\n"), [['@a/b@1.0.0', 'lodash@4.17.0'], 0]);
+  assert.deepEqual(names('yarn.lock', '<html>not a lock'), [[], 1]);
+  assert.deepEqual(names('requirements.txt', '# c\n-r base.txt\ndjango \\\n  ==2.0 \\\n  --hash=sha256:aa\njinja2>=2,==2.0\nuvicorn[standard]==0.1 ; python_version > "3"\nflask>=0.1,<0.5\nrequests\nx==1.*\nepoch==1!2.0\n'), [['django@2.0', 'jinja2@2.0', 'uvicorn@0.1', 'epoch@1!2.0'], 3]);
+  const r = await run({ files: [{ filename: 'requirements.txt', status: 'modified', additions: 1, deletions: 0, patch: '@@ -1 +1,2 @@\n+x' }], contents: readAt('requirements.txt', 'old>=1\n', 'old>=1\nflask>=0.1\n') });
+  assert.match(r.printed, /::warning::requirements\.txt: 1 added entry names no exact version .*flask/);
+});
+
+test('a renamed file, more than one page, a refused name and more than 40 advisories', async () => {
+  const vulnerable = q => (q.package.name === 'django' ? ['GHSA-1'] : []);
+  const records = { 'GHSA-1': { id: 'GHSA-1', database_specific: { severity: 'CRITICAL' } } };
+  const renamed = await run({ files: [noDiff('requirements.txt', 'renamed', { previous_filename: 'docs/old.txt' })], contents: { [`${START}:docs/old.txt`]: 'Django==2.0', [`${HEAD}:requirements.txt`]: 'Django==2.0' }, osv: vulnerable, records });
+  assert.equal(renamed.code, 1);
+  const file = { filename: 'requirements.txt', status: 'added', additions: 1, deletions: 0, patch: '@@ -0,0 +1 @@\n+x' };
+  assert.equal((await run({ files: [file], contents: readAt('requirements.txt', undefined, 'Django==2.0'), osv: vulnerable, records, page: true })).code, 1);
+  const refused = await run({ files: [file], contents: readAt('requirements.txt', undefined, 'a==1\nodd===refuse\nb==1\nDjango==2.0'), osv: vulnerable, records });
+  assert.equal(refused.code, 1);
+  assert.match(refused.printed, /could not look up 1 added package, such as odd refuse/);
+  const many = Object.fromEntries(Array.from({ length: 41 }, (_, i) => [`V-${i}`, { id: `V-${i}`, database_specific: { severity: i === 40 ? 'CRITICAL' : 'LOW' } }]));
+  assert.equal((await run({ files: [file], contents: readAt('requirements.txt', undefined, Array.from({ length: 41 }, (_, i) => `p${i}==1`).join('\n')), osv: q => [`V-${q.package.name.slice(1)}`], records: many })).code, 1);
+});
+
+test('the advice names one version that is free of all of them', async () => {
+  const affected = events => [{ package: { name: 'lodash' }, ranges: [{ type: 'GIT', events: [{ fixed: 'abcdef0123' }] }, { type: 'SEMVER', events }] }];
+  const high = { database_specific: { severity: 'HIGH' } };
+  const r = await run({ ...upgraded, osv: () => ['A-1', 'B-1'], records: { 'A-1': { id: 'A-1', ...high, affected: affected([{ fixed: '3.0.1' }, { fixed: '4.17.21' }]) }, 'B-1': { id: 'B-1', ...high, affected: affected([{ fixed: '4.17.23' }, { fixed: '5.0.0' }]) } } });
+  assert.match(r.printed, /Upgrade lodash to 4\.17\.23 or later\./);
+  assert.equal((await run({ ...upgraded, osv: () => ['A-1'], records: { 'A-1': { id: 'A-1', ...high, aliases: ['CVE-1'] } }, inputs: { 'INPUT_IGNORE-ADVISORIES': 'cve-1' } })).code, 0);
+});
+
+test('keys by their right names, and what only looks like one', () => {
+  const name = text => secretOnLine('a.js', text)?.name;
+  const mixed = 'aB3'.repeat(16);
+  assert.equal(name(`x = "sk-ant-api03-${mixed}"`), 'An Anthropic API key');
+  assert.equal(name(`x = "sk-proj-${mixed}"`), 'An OpenAI API key');
+  assert.equal(name('-----BEGIN PGP PRIVATE KEY ' + 'BLOCK-----'), 'A private key');
+  assert.equal(name('url: postgres://postgres:postgres@localhost:5432/test'), undefined);
+  assert.equal(name('url: postgres://app:hunter2x@db.example.net/test'), 'A database URL with a password');
+  assert.equal(name('SLACK=xoxb-your-bot-token'), undefined);
+  assert.equal(name('SLACK=xoxb-123456789012-' + mixed), 'A Slack token');
+  assert.equal(name('class="sk-some-very-long-kebab-case-class-name-that-goes-on-and-on"'), undefined);
+});
+
+test('fail-if-incomplete, and the start file runs through a link', async () => {
+  assert.equal((await run({ ...upgraded, osv: null, inputs: { 'INPUT_FAIL-IF-INCOMPLETE': 'true' } })).code, 1);
+  const dir = mkdtempSync(join(tmpdir(), 'link-'));
+  symlinkSync(process.cwd(), join(dir, 'action'));
+  const r = spawnSync(process.execPath, [join(dir, 'action/dist/index.js')], { env: {}, encoding: 'utf8' });
+  assert.equal(r.status, 1);
+  assert.match(r.stdout, /No GitHub token/);
 });

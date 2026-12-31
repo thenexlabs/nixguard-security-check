@@ -14,6 +14,9 @@ inputs:
   ignore-advisories:
     description: Advisory ids you have decided to accept, such as GHSA-xxxx-xxxx-xxxx, one per line.
     default: ''
+  fail-if-incomplete:
+    description: 'true to also stop the check when something could not be checked.'
+    default: 'false'
   token:
     description: The token used to read the pull request. The one GitHub makes for the job is enough.
     default: ${{ github.token }}
@@ -24,4 +27,4 @@ outputs:
     description: '"true" when everything could be checked, "false" when the summary lists something that was not.'
 runs:
   using: node24
-  main: dist/main.js
+  main: dist/index.js

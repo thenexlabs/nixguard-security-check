@@ -25,10 +25,10 @@ async function isRateLimit(response: Response): Promise<boolean> {
   return /secondary rate limit|rate limit exceeded/i.test(body.slice(0, 2_000));
 }
 
-export async function githubGet(token: string, signal: AbortSignal | undefined, path: string, raw = false, maxBytes?: number) {
+async function request(token: string, signal: AbortSignal | undefined, path: string, accept: string): Promise<Response> {
   const response = await fetch(`${API}${path}`, {
     method: 'GET', redirect: 'error', signal: signal ? AbortSignal.any([AbortSignal.timeout(30_000), signal]) : AbortSignal.timeout(30_000),
-    headers: { Authorization: `Bearer ${token}`, Accept: raw ? 'application/vnd.github.raw' : 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', 'User-Agent': 'NixGuard' },
+    headers: { Authorization: `Bearer ${token}`, Accept: accept, 'X-GitHub-Api-Version': '2022-11-28', 'User-Agent': 'NixGuard' },
   });
   if (response.status === 401) throw new GithubError('GitHub refused the token.');
   if (await isRateLimit(response)) throw new GithubError('GitHub is busy. Run this check again in a few minutes.');
@@ -36,11 +36,22 @@ export async function githubGet(token: string, signal: AbortSignal | undefined, 
     throw new GithubError('GitHub did not let this check read the pull request. Give the job these permissions: contents: read and pull-requests: read.');
   }
   if (!response.ok) throw new GithubError('GitHub could not be read. Run this check again later.');
-  if (maxBytes !== undefined && Number(response.headers.get('content-length') ?? 0) > maxBytes) {
-    await response.body?.cancel().catch(() => undefined);
-    throw new GithubError('A file is too large to check.');
+  return response;
+}
+
+const githubGet = async (token: string, signal: AbortSignal | undefined, path: string) => (await request(token, signal, path, 'application/vnd.github+json')).json();
+
+/** A file's bytes, or null when there are more than `maxBytes`. Counted as they arrive: a header can be missing or wrong. */
+export async function githubRead(token: string, signal: AbortSignal | undefined, path: string, maxBytes: number): Promise<Uint8Array | null> {
+  const response = await request(token, signal, path, 'application/vnd.github.raw');
+  const parts: Uint8Array[] = [];
+  let size = 0;
+  for await (const part of response.body ?? []) {
+    size += part.length;
+    if (size > maxBytes) return null; // leaving the loop closes the connection
+    parts.push(part);
   }
-  return raw ? response.text() : response.json();
+  return Buffer.concat(parts);
 }
 
 const sha = (value: unknown) => (typeof value === 'string' && /^[0-9a-f]{40}$/.test(value) ? value : null);

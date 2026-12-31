@@ -10,16 +10,16 @@ export interface ScanFinding {
 
 // --- 1. Secrets ---
 type SecretRule = { name: string; pattern: RegExp; severity: Severity };
-const LOCAL_DB_EXAMPLE = /^(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|rediss|amqps?):\/\/[^\s:/@'"]+:password@(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:[/?#]|$)/;
+const LOCAL_DB_EXAMPLE = /^(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|rediss|amqps?):\/\/[^\s:/@'"]+:[^\s:/@'"]+@(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:[/?#]|$)/;
 const SECRET_RULES: SecretRule[] = [
-  { name: 'A private key', pattern: /-----BEGIN [A-Z ]*PRIVATE KEY-----/, severity: 'critical' },
+  { name: 'A private key', pattern: /-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----/, severity: 'critical' },
   { name: 'An AWS access key', pattern: /\b(?!AKIAIOSFODNN7EXAMPLE\b)(?:AKIA|ASIA)[0-9A-Z]{16}\b/, severity: 'critical' },
   { name: 'A GitHub token', pattern: /\b(?:(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{40,})\b/, severity: 'critical' },
   { name: 'A NixGuard key', pattern: /\bng[adkrs]_[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])/, severity: 'critical' },
   { name: 'A Stripe live key', pattern: /\b(?:sk|rk)_live_[A-Za-z0-9]{16,}\b/, severity: 'critical' },
-  { name: 'An OpenAI API key', pattern: /\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{40,}\b/, severity: 'critical' },
+  { name: 'An OpenAI API key', pattern: /\bsk-(?!ant-)(?=[\w-]*\d)(?=[\w-]*[A-Z])(?=[\w-]*[a-z])(?:proj-|svcacct-)?[A-Za-z0-9_-]{40,}\b/, severity: 'critical' },
   { name: 'An Anthropic API key', pattern: /\bsk-ant-[A-Za-z0-9_-]{40,}\b/, severity: 'critical' },
-  { name: 'A Slack token', pattern: /\bxox[abprs]-[A-Za-z0-9-]{10,}/, severity: 'high' },
+  { name: 'A Slack token', pattern: /\bxox[abprs]-(?=[A-Za-z0-9-]*\d{6})[A-Za-z0-9-]{10,}/, severity: 'high' },
   { name: 'A Slack webhook URL', pattern: /https:\/\/hooks\.slack\.com\/services\/[A-Za-z0-9/]{20,}/, severity: 'high' },
   { name: 'A Google API key', pattern: /\bAIza[0-9A-Za-z_-]{35}\b/, severity: 'high' },
   { name: 'A database URL with a password', pattern: /\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|rediss|amqps?):\/\/[^\s:/@'"]+:[^\s@'"$<{]{3,}@[^\s'"]+/g, severity: 'high' },
@@ -92,7 +92,7 @@ function secretOnLongLine(path: string, text: string) {
   return worst;
 }
 
-/** At most one finding per line (the most severe rule that matches), and at most 50 per pull request. */
+/** At most one finding per line: the most severe rule that matches. */
 export function scanSecrets(files: readonly { path: string; status?: string; patch?: string | null }[]): ScanFinding[] {
   const out: ScanFinding[] = [];
   for (const file of files) {
@@ -100,7 +100,6 @@ export function scanSecrets(files: readonly { path: string; status?: string; pat
     for (const { line, text } of addedLines(file.patch)) {
       const hit = text.length > 5_000 ? secretOnLongLine(file.path, text) : secretOnLine(file.path, text);
       if (hit) out.push(secretFinding(file.path, line, hit.name, hit.severity));
-      if (out.length >= 50) return out;
     }
   }
   return out;
@@ -111,24 +110,28 @@ export type Ecosystem = 'npm' | 'PyPI' | 'Go' | 'crates.io' | 'RubyGems' | 'Pack
 export interface Dependency { ecosystem: Ecosystem; name: string; version: string }
 type Pin = Pick<Dependency, 'name' | 'version'>;
 // null distinguishes a malformed lock from a valid lock with no public pins.
-type Parser = { ecosystem: Ecosystem; parse: (text: string) => Pin[] | null };
+// `miss` is told each entry that names a package this check cannot look up, so that it is reported and not passed over.
+type Miss = (entry: string) => void;
+type Parser = { ecosystem: Ecosystem; parse: (text: string, miss: Miss) => Pin[] | null };
 
 const json = (text: string): unknown => { try { return JSON.parse(text); } catch { return null; } };
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
-const VERSION = /^[0-9A-Za-z][0-9A-Za-z.+_~-]{0,63}$/;
+const VERSION = /^[0-9A-Za-z][0-9A-Za-z.+_~!-]{0,63}$/;
 const NAME = /^[@_A-Za-z0-9][@A-Za-z0-9._/+:-]{0,213}$/;
 const validPin = (ecosystem: Ecosystem, { name, version }: Pin) =>
   NAME.test(name) && (ecosystem === 'Maven' || !name.includes(':')) && VERSION.test(version);
 
-function npmLock(text: string) {
+function npmLock(text: string, miss: Miss) {
   const data = json(text);
   if (!isObj(data)) return [];
   const out: { name: string; version: string }[] = [];
   if (isObj(data.packages)) { // lockfile v2 and v3
     for (const [key, value] of Object.entries(data.packages)) {
       const at = key.lastIndexOf('node_modules/');
-      if (at < 0 || !isObj(value) || value.link === true || typeof value.version !== 'string') continue;
-      out.push({ name: key.slice(at + 'node_modules/'.length), version: value.version });
+      if (at < 0 || (isObj(value) && value.link === true)) continue;
+      if (!isObj(value) || typeof value.version !== 'string') { miss(key); continue; }
+      // An alias ("safe": "npm:lodash@4") is installed under one name and is another package.
+      out.push({ name: typeof value.name === 'string' ? value.name : key.slice(at + 'node_modules/'.length), version: value.version });
     }
     return out;
   }
@@ -136,7 +139,10 @@ function npmLock(text: string) {
     if (!isObj(deps) || depth > 50) return;
     for (const [name, value] of Object.entries(deps)) {
       if (!isObj(value)) continue;
-      if (typeof value.version === 'string') out.push({ name, version: value.version });
+      const alias = typeof value.version === 'string' ? /^npm:(.+)@([^@]+)$/.exec(value.version) : null;
+      if (alias) out.push({ name: alias[1], version: alias[2] });
+      else if (typeof value.version === 'string') out.push({ name, version: value.version });
+      else miss(name);
       walk(value.dependencies, depth + 1);
     }
   };
@@ -145,61 +151,81 @@ function npmLock(text: string) {
 }
 
 /** yarn.lock v1 ("a@^1:" then '  version "1.2.3"') and Yarn 2+ ('"a@npm:^1":' then "  version: 1.2.3"). */
-function yarnLock(text: string) {
+function yarnLock(text: string, miss: Miss) {
   const out: { name: string; version: string }[] = [];
-  let name: string | null = null;
+  let entry = '', name: string | null = null, last: Pin | null = null;
+  const close = () => { if (entry && name) miss(entry); entry = ''; name = null; };
   for (const line of text.split('\n')) {
-    if (/^\S.*:\s*$/.test(line) && !line.startsWith('#')) {
+    if (/^\S/.test(line)) {
+      close();
+      if (line.startsWith('#') || /^__metadata:\s*$/.test(line)) continue;
       const spec = line.replace(/:\s*$/, '').split(',')[0].trim().replace(/^"|"$/g, '');
       const at = spec.indexOf('@', 1);
-      name = at > 0 && !/@(?:workspace|patch|link|portal|file):/.test(spec) ? spec.slice(0, at) : null;
+      if (!/:\s*$/.test(line) || at <= 0) { miss(line.slice(0, 200)); continue; }
+      if (/@(?:workspace|link|portal|file):/.test(spec)) continue;
+      const target = spec.slice(at + 1).replace(/^patch:/, '');
+      // "safe@npm:lodash@^4" installs lodash. Yarn 2+ also says what it installed on its resolution line, read below.
+      const alias = /^npm:((?:@[^@/]+\/)?[^@]+)@/.exec(target);
+      entry = spec; name = alias ? alias[1] : spec.slice(0, at);
       continue;
     }
+    const resolution = /^\s+resolution:\s+"((?:@[^@/]+\/)?[^@"]+)@npm:/.exec(line);
+    if (entry && resolution) { if (name) name = resolution[1]; else if (last) last.name = resolution[1]; }
     const version = /^\s+version:?\s+"?([^"\s]+)"?\s*$/.exec(line);
-    if (name && version) { out.push({ name, version: version[1] }); name = null; }
+    if (name && version) { last = { name, version: version[1] }; out.push(last); name = null; }
   }
+  close();
   return out;
 }
 
 /** pnpm-lock.yaml v5 ("/a/1.2.3:"), v6 ("/a@1.2.3:") and v9 ("a@1.2.3:"), under packages: or snapshots:. */
-function pnpmLock(text: string) {
+function pnpmLock(text: string, miss: Miss) {
   const out: { name: string; version: string }[] = [];
-  let inPackages = false;
+  let inPackages = false, indent = '';
   for (const line of text.split('\n')) {
-    if (/^\S/.test(line)) { inPackages = /^(?:packages|snapshots):/.test(line); continue; }
-    if (!inPackages || !/^ {2}\S/.test(line)) continue;
-    const key = line.trim().replace(/:$/, '').replace(/^['"]|['"]$/g, '').replace(/^\//, '');
+    if (/^\S/.test(line)) { inPackages = /^["']?(?:packages|snapshots)["']?:/.test(line); indent = ''; continue; }
+    const depth = /^( +)[^\s#]/.exec(line)?.[1];
+    if (!inPackages || !depth) continue;
+    indent ||= depth;
+    if (depth !== indent) continue;
+    const key = line.trim().replace(/:(?:\s*\{\})?$/, '').replace(/^['"]|['"]$/g, '').replace(/^\//, '');
     const modern = /^((?:@[^/@\s]+\/)?[^@\s/()]+)@([0-9][^()\s]*)/.exec(key);
     const v5 = /^((?:@[^/\s]+\/)?[^/\s]+)\/([0-9][^_()/\s]*)/.exec(key);
     const hit = modern ?? v5;
     if (hit) out.push({ name: hit[1], version: hit[2] });
+    else if (!/^(?:file:|link:|@?[^\s]+@(?:file|link):)/.test(key)) miss(key);
   }
   return out;
 }
 
-function requirementsTxt(text: string) {
+function requirementsTxt(text: string, miss: Miss) {
   const out: { name: string; version: string }[] = [];
-  for (const raw of text.split('\n')) {
-    const hit = /^\s*([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]*\])?\s*===?\s*([0-9][^\s;#,]*)/.exec(raw);
-    if (hit) out.push({ name: hit[1], version: hit[2] });
+  for (const raw of text.replace(/\\\r?\n/g, ' ').split('\n')) {
+    const line = raw.replace(/(?:^|\s)#.*$/, '').trim();
+    if (!line || line.startsWith('-')) continue; // options, and files named by -r that are read on their own
+    const spec = /^([A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:\[[^\]]*\])?\s*\(?([^;@]*?)\)?\s*(?:;.*|\s--.*)?$/.exec(line);
+    const pin = spec?.[2].split(',').map(part => /^\s*===?\s*([^\s*]+)\s*$/.exec(part)?.[1]).find(Boolean);
+    if (spec && pin) out.push({ name: spec[1], version: pin });
+    else miss(line.slice(0, 200));
   }
   return out;
 }
 
 /** [[package]] tables with name = "..." and version = "..." (poetry.lock, uv.lock, Cargo.lock). Cargo and uv: only packages whose source line matches `source` (a registry), so the project's own names are left out. */
-function tomlPackages(text: string, source: RegExp | null) {
+function tomlPackages(text: string, source: RegExp | null, miss: Miss) {
   const out: { name: string; version: string }[] = [];
-  for (const block of text.split(/^\[\[package\]\]\s*$/m).slice(1)) {
-    const body = block.split(/^\[/m)[0];
-    const name = /^name\s*=\s*"([^"]+)"/m.exec(body)?.[1];
-    const version = /^version\s*=\s*"([^"]+)"/m.exec(body)?.[1];
+  for (const block of text.split(/^[ \t]*\[\[[ \t]*package[ \t]*\]\][ \t]*(?:#.*)?\r?$/m).slice(1)) {
+    const body = block.split(/^[ \t]*\[/m)[0];
+    const read = (key: string) => new RegExp(`^[ \\t]*${key}[ \\t]*=[ \\t]*(?:"([^"]+)"|'([^']+)')`, 'm').exec(body);
+    const name = read('name'), version = read('version');
     if (source && !source.test(body)) continue;
-    if (name && version) out.push({ name, version });
+    if (name && version) out.push({ name: name[1] ?? name[2], version: version[1] ?? version[2] });
+    else miss((name?.[0] ?? body.trim()).slice(0, 200));
   }
   return out;
 }
 
-function pipfileLock(text: string) {
+function pipfileLock(text: string, miss: Miss) {
   const data = json(text);
   if (!isObj(data)) return [];
   const out: { name: string; version: string }[] = [];
@@ -208,42 +234,64 @@ function pipfileLock(text: string) {
     for (const [name, value] of Object.entries(section)) {
       const version = isObj(value) && typeof value.version === 'string' ? /^===?(.+)$/.exec(value.version)?.[1] : null;
       if (version) out.push({ name, version });
+      else miss(name);
     }
   }
   return out;
 }
 
-/** require lines of go.mod, one-line and block form. OSV takes Go versions without the leading "v". */
-function goMod(text: string) {
-  const out: { name: string; version: string }[] = [];
-  let block = false;
+/** require lines of go.mod, one-line and block form, with what replace lines put in their place. OSV takes Go versions without the leading "v". */
+function goMod(text: string, miss: Miss) {
+  const pins: { name: string; version: string }[] = [];
+  const swaps: { from: string; at?: string; to: string; version?: string }[] = [];
+  let block = '';
   for (const raw of text.split('\n')) {
-    const line = raw.replace(/\/\/.*$/, '').trim();
-    if (/^require\s*\($/.test(line)) { block = true; continue; }
-    if (block && line === ')') { block = false; continue; }
-    const hit = /^(?:require\s+)?(\S+)\s+v(\d\S*)$/.exec(line);
-    if (hit && (block || line.startsWith('require'))) out.push({ name: hit[1], version: hit[2].replace(/\+incompatible$/, '') });
+    let line = raw.replace(/\/\/.*$/, '').trim();
+    const open = /^(\w+)\s*\($/.exec(line);
+    if (open) { block = open[1]; continue; }
+    if (line === ')') { block = ''; continue; }
+    if (!line) continue;
+    const verb = block || (/^(require|replace)\s+/.exec(line)?.[1] ?? '');
+    if (!block) line = line.replace(/^(?:require|replace)\s+/, '');
+    line = line.replace(/"/g, '');
+    if (verb === 'require') {
+      const hit = /^(\S+)\s+v(\d\S*)$/.exec(line);
+      if (hit) pins.push({ name: hit[1], version: hit[2] }); else miss(line.slice(0, 200));
+    } else if (verb === 'replace') {
+      const hit = /^(\S+)(?:\s+v(\S+))?\s+=>\s+(\S+)(?:\s+v(\S+))?$/.exec(line);
+      if (hit) swaps.push({ from: hit[1], at: hit[2], to: hit[3], version: hit[4] }); else miss(line.slice(0, 200));
+    }
   }
-  return out;
+  const out: { name: string; version: string }[] = [];
+  for (const pin of pins) {
+    const swap = swaps.find(s => s.from === pin.name && s.at === pin.version) ?? swaps.find(s => s.from === pin.name && !s.at);
+    if (swap && !swap.version) continue; // a folder of the repository itself
+    out.push(swap?.version ? { name: swap.to, version: swap.version } : pin);
+  }
+  return out.map(pin => ({ name: pin.name, version: pin.version.replace(/\+incompatible$/, '') }));
 }
 
-function gemfileLock(text: string) {
+function gemfileLock(text: string, miss: Miss) {
   const out: { name: string; version: string }[] = [];
   let inGem = false;
   for (const line of text.split('\n')) {
     if (/^\S/.test(line)) { inGem = line.trim() === 'GEM'; continue; }
     const hit = inGem ? /^ {4}([A-Za-z0-9._-]+) \(([0-9][^)\s-]*)(?:-[^)]*)?\)\s*$/.exec(line) : null;
     if (hit) out.push({ name: hit[1], version: hit[2] });
+    else if (inGem && /^ {4}\S/.test(line)) miss(line.trim());
   }
   return out;
 }
 
-function composerLock(text: string) {
+function composerLock(text: string, miss: Miss) {
   const data = json(text);
   if (!isObj(data)) return [];
-  return [data.packages, data['packages-dev']].flatMap(list => (Array.isArray(list) ? list : []))
-    .filter((p): p is { name: string; version: string } => isObj(p) && typeof p.name === 'string' && typeof p.version === 'string')
-    .map(p => ({ name: p.name, version: p.version.replace(/^v/, '') }));
+  const out: { name: string; version: string }[] = [];
+  for (const p of [data.packages, data['packages-dev']].flatMap(list => (Array.isArray(list) ? list as unknown[] : []))) {
+    if (isObj(p) && typeof p.name === 'string' && typeof p.version === 'string') out.push({ name: p.name, version: p.version.replace(/^v/, '') });
+    else miss(isObj(p) && typeof p.name === 'string' ? p.name : 'a package without a name');
+  }
+  return out;
 }
 
 const publicNpm = /^https:\/\/registry\.npmjs\.org(?:\/|$)/;
@@ -501,11 +549,11 @@ const PARSERS: Record<string, Parser> = {
   'npm-shrinkwrap.json': { ecosystem: 'npm', parse: npmLock },
   'yarn.lock': { ecosystem: 'npm', parse: yarnLock },
   'pnpm-lock.yaml': { ecosystem: 'npm', parse: pnpmLock },
-  'poetry.lock': { ecosystem: 'PyPI', parse: text => tomlPackages(text, null) },
-  'uv.lock': { ecosystem: 'PyPI', parse: text => tomlPackages(text, /^source\s*=\s*\{\s*registry\s*=/m) },
+  'poetry.lock': { ecosystem: 'PyPI', parse: (text, miss) => tomlPackages(text, null, miss) },
+  'uv.lock': { ecosystem: 'PyPI', parse: (text, miss) => tomlPackages(text, /^[ \t]*source\s*=\s*\{\s*registry\s*=/m, miss) },
   'Pipfile.lock': { ecosystem: 'PyPI', parse: pipfileLock },
   'go.mod': { ecosystem: 'Go', parse: goMod },
-  'Cargo.lock': { ecosystem: 'crates.io', parse: text => tomlPackages(text, /^source\s*=\s*"registry\+/m) },
+  'Cargo.lock': { ecosystem: 'crates.io', parse: (text, miss) => tomlPackages(text, /^[ \t]*source\s*=\s*["'](?:registry|sparse)\+/m, miss) },
   'Gemfile.lock': { ecosystem: 'RubyGems', parse: gemfileLock },
   'composer.lock': { ecosystem: 'Packagist', parse: composerLock },
 };
@@ -531,28 +579,29 @@ export function isReadableDependencyFile(path: string, text: string): boolean {
   const parser = parserFor(path);
   if (!parser) return false;
   if (Object.values(LOCK_READERS).includes(parser)) {
-    const pins = parser.parse(text);
+    const pins = parser.parse(text, () => undefined);
     return pins !== null && pins.every(p => validPin(parser.ecosystem, p));
   }
   const name = path.split('/').pop() ?? path;
   if (/\.json$/.test(name) || name === 'Pipfile.lock' || name === 'composer.lock') return isObj(json(text));
-  return name !== 'pnpm-lock.yaml' || /^lockfileVersion:/m.test(text);
+  return name !== 'pnpm-lock.yaml' || /^["']?lockfileVersion["']?:/m.test(text);
 }
 
-function packageName(ecosystem: Ecosystem, name: string) {
+/** The name as OSV writes it: it matches names exactly. */
+export function packageName(ecosystem: Ecosystem, name: string) {
   if (ecosystem === 'PyPI') return name.toLowerCase().replace(/[-_.]+/g, '-');
   return ecosystem === 'NuGet' ? name.toLowerCase() : name;
 }
 const pinKey = (p: Dependency) => packageName(p.ecosystem, p.name) + '@' + p.version;
 
 /** Every valid name@version in a dependency file, without duplicates. */
-export function parseDependencies(path: string, text: string): Dependency[] {
+export function parseDependencies(path: string, text: string, miss: Miss = () => undefined): Dependency[] {
   const parser = parserFor(path);
   if (!parser) return [];
   const seen = new Set<string>();
   const out: Dependency[] = [];
-  for (const { name, version } of parser.parse(text) ?? []) {
-    if (!validPin(parser.ecosystem, { name, version })) continue;
+  for (const { name, version } of parser.parse(text, miss) ?? []) {
+    if (!validPin(parser.ecosystem, { name, version })) { miss(`${name} ${version}`.slice(0, 200)); continue; }
     const key = pinKey({ ecosystem: parser.ecosystem, name, version });
     if (seen.has(key)) continue;
     seen.add(key);
@@ -567,49 +616,102 @@ export function introducedDependencies(path: string, base: string | null, head: 
   return parseDependencies(path, head).filter(d => !before.has(pinKey(d)));
 }
 
+/** Entries the pull request adds to a dependency file that name a package this check cannot look up. */
+export function introducedUnread(path: string, base: string | null, head: string): string[] {
+  const read = (text: string) => { const found = new Set<string>(); parseDependencies(path, text, entry => found.add(entry)); return found; };
+  const before = base === null ? new Set<string>() : read(base);
+  return [...read(head)].filter(entry => !before.has(entry));
+}
+
 /** The first line of the file that names the package, or 1. */
 export function lineOf(text: string, name: string): number {
-  const lines = text.split('\n');
-  const index = lines.findIndex(line => line.includes(name));
-  return index >= 0 ? index + 1 : 1;
+  const at = text.indexOf(name);
+  let line = 1;
+  for (let i = text.indexOf('\n'); i >= 0 && i < at; i = text.indexOf('\n', i + 1)) line++;
+  return line;
 }
 
 // --- OSV answers (https://google.github.io/osv.dev/api/) ---
-export interface OsvVuln { id: string; summary?: string; severity: Severity; fixed: string[] }
+/** `severity` is null when the record does not say. `fixed`: the versions this package was fixed in. */
+export interface OsvVuln { id: string; aliases: string[]; summary?: string; severity: Severity | null; fixed: string[] }
 export const OSV_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$/;
 
 const clip = (value: unknown, max: number) => (typeof value === 'string' ? value.replace(/\s+/g, ' ').trim().slice(0, max) : '');
 
+/** The base score of a CVSS 3 vector (https://www.first.org/cvss/v3.1/specification-document, section 7.1), or null. */
+export function cvss3(vector: string): number | null {
+  if (!/^CVSS:3\.[01]\//.test(vector)) return null;
+  const m = Object.fromEntries(vector.split('/').slice(1).map(part => part.split(':')));
+  const changed = m.S === 'C';
+  const pick = (table: Record<string, number>, key: string) => (Object.hasOwn(table, m[key] ?? '') ? table[m[key]] : NaN);
+  const impact = { H: 0.56, L: 0.22, N: 0 };
+  const iss = 1 - (1 - pick(impact, 'C')) * (1 - pick(impact, 'I')) * (1 - pick(impact, 'A'));
+  const hurt = changed ? 7.52 * (iss - 0.029) - 3.25 * (iss - 0.02) ** 15 : 6.42 * iss;
+  const ease = 8.22 * pick({ N: 0.85, A: 0.62, L: 0.55, P: 0.2 }, 'AV') * pick({ L: 0.77, H: 0.44 }, 'AC')
+    * pick(changed ? { N: 0.85, L: 0.68, H: 0.5 } : { N: 0.85, L: 0.62, H: 0.27 }, 'PR') * pick({ N: 0.85, R: 0.62 }, 'UI');
+  if (Number.isNaN(hurt + ease) || !/^[UC]$/.test(m.S ?? '')) return null;
+  if (hurt <= 0) return 0;
+  return Math.ceil(Number((Math.min((changed ? 1.08 : 1) * (hurt + ease), 10) * 10).toFixed(4))) / 10;
+}
+
+function severityOf(data: Record<string, unknown>, affected: Record<string, unknown>[]): Severity | null {
+  if (/^MAL-/.test(String(data.id))) return 'critical'; // malicious on purpose, not a mistake in it
+  const words: Record<string, Severity> = { CRITICAL: 'critical', HIGH: 'high', MODERATE: 'medium', MEDIUM: 'medium', LOW: 'low' };
+  const label = clip(isObj(data.database_specific) ? data.database_specific.severity : '', 20).toUpperCase();
+  if (Object.hasOwn(words, label)) return words[label];
+  const scores = [data, ...affected].flatMap(part => (Array.isArray(part.severity) ? part.severity as unknown[] : []))
+    .map(entry => (isObj(entry) && typeof entry.score === 'string' ? cvss3(entry.score) : null)).filter(score => score !== null);
+  if (scores.length) { const top = Math.max(...scores); return top >= 9 ? 'critical' : top >= 7 ? 'high' : top >= 4 ? 'medium' : 'low'; }
+  // RustSec notices such as "unmaintained" are not vulnerabilities.
+  if (affected.some(part => isObj(part.database_specific) && typeof part.database_specific.informational === 'string')) return 'low';
+  return null;
+}
+
 /** A vulnerability record from GET /v1/vulns/{id}, reduced to what a finding shows. Untrusted input. */
 export function readOsvVuln(data: unknown, pkg: Dependency): OsvVuln | null {
   if (!isObj(data) || typeof data.id !== 'string' || !OSV_ID.test(data.id)) return null;
-  const label = clip(isObj(data.database_specific) ? data.database_specific.severity : '', 20).toUpperCase();
-  const severity: Severity = label === 'CRITICAL' ? 'critical' : label === 'HIGH' ? 'high' : label === 'LOW' ? 'low' : 'medium';
+  const name = packageName(pkg.ecosystem, pkg.name);
+  const affected = (Array.isArray(data.affected) ? data.affected as unknown[] : []).filter(isObj)
+    .filter(part => isObj(part.package) && typeof part.package.name === 'string' && packageName(pkg.ecosystem, part.package.name) === name);
   const fixed = new Set<string>();
-  for (const affected of Array.isArray(data.affected) ? data.affected : []) {
-    if (!isObj(affected) || !isObj(affected.package) || typeof affected.package.name !== 'string' ||
-        packageName(pkg.ecosystem, affected.package.name) !== packageName(pkg.ecosystem, pkg.name)) continue;
-    for (const range of Array.isArray(affected.ranges) ? affected.ranges : []) {
-      for (const event of isObj(range) && Array.isArray(range.events) ? range.events : []) {
-        const version = isObj(event) ? clip(event.fixed, 64) : '';
-        if (version && VERSION.test(version)) fixed.add(version);
-      }
+  for (const range of affected.flatMap(part => (Array.isArray(part.ranges) ? part.ranges as unknown[] : []))) {
+    if (!isObj(range) || range.type === 'GIT' || !Array.isArray(range.events)) continue; // GIT ranges name commits
+    for (const event of range.events) {
+      const version = isObj(event) ? clip(event.fixed, 64) : '';
+      if (version && VERSION.test(version)) fixed.add(version);
     }
   }
-  return { id: data.id, summary: clip(data.summary, 300) || undefined, severity, fixed: [...fixed].slice(0, 5) };
+  const aliases = (Array.isArray(data.aliases) ? data.aliases as unknown[] : []).filter((id): id is string => typeof id === 'string' && OSV_ID.test(id)).slice(0, 50);
+  return { id: data.id, aliases, summary: clip(data.summary, 300) || undefined, severity: severityOf(data, affected), fixed: [...fixed] };
 }
 
-/** One finding per vulnerable package, with its most severe vulnerability's severity. */
+/** By the numbers in them: 4.17.9 is before 4.17.21. */
+export function compareVersions(a: string, b: string): number {
+  const numbers = (v: string) => v.replace(/^v/, '').split(/[.+_-]/).map(part => (/^\d+$/.test(part) ? Number(part) : -1));
+  const x = numbers(a), y = numbers(b);
+  for (let i = 0; i < Math.max(x.length, y.length); i++) { const d = (x[i] ?? 0) - (y[i] ?? 0); if (d) return d; }
+  return 0;
+}
+
+/** One finding per vulnerable package, with its most severe vulnerability's severity. One that no record rates counts as high. */
 export function dependencyFinding(file: string, line: number, pkg: Dependency, vulns: readonly OsvVuln[]): ScanFinding {
-  const rank: Record<Severity, number> = { critical: 0, high: 1, medium: 2, low: 3 };
-  const sorted = [...vulns].sort((a, b) => rank[a.severity] - rank[b.severity] || a.id.localeCompare(b.id));
+  // Two databases often describe one vulnerability: the one that says how serious it is speaks for both.
+  const same = (a: OsvVuln, b: OsvVuln) => a.aliases.includes(b.id) || b.aliases.includes(a.id) || a.aliases.some(id => b.aliases.includes(id));
+  const rated = vulns.map(v => ({ ...v, severity: v.severity ?? vulns.find(o => o.severity && same(o, v))?.severity ?? 'high' as Severity }));
+  const sorted = rated.sort((a, b) => RANK[a.severity] - RANK[b.severity] || a.id.localeCompare(b.id));
   const ids = sorted.slice(0, 5).map(v => v.id).join(', ') + (sorted.length > 5 ? ` and ${sorted.length - 5} more` : '');
-  const fixed = [...new Set(sorted.flatMap(v => v.fixed))].slice(0, 3);
   const count = sorted.length === 1 ? 'a known vulnerability' : `${sorted.length} known vulnerabilities`;
+  // For each one the first fix after this version, and of those the last: the version that is free of them all.
+  const fixes = sorted.map(v => v.fixed.filter(f => compareVersions(f, pkg.version) > 0).sort(compareVersions)[0]);
+  const known = fixes.filter(f => f !== undefined).sort(compareVersions);
+  const open = fixes.length - known.length;
+  const malware = sorted.some(v => /^MAL-/.test(v.id));
   return {
-    file, line, severity: sorted[0]?.severity ?? 'medium', category: 'dependency', source: 'scan',
-    title: `${pkg.name} ${pkg.version} has ${count}`,
-    why: `${sorted[0]?.summary ? `${sorted[0].summary}. ` : ''}This pull request adds ${pkg.name} ${pkg.version} (${pkg.ecosystem}). Advisories: ${ids}.`,
-    suggestedFix: fixed.length ? `Upgrade ${pkg.name} to a fixed version (${fixed.join(', ')} or later).` : `No fixed version is published yet. Consider removing or replacing ${pkg.name}.`,
+    file, line, severity: sorted[0]?.severity ?? 'high', category: 'dependency', source: 'scan',
+    title: malware ? `${pkg.name} ${pkg.version} is reported as malicious` : `${pkg.name} ${pkg.version} has ${count}`,
+    why: `${sorted[0]?.summary ? `${sorted[0].summary.replace(/\.$/, '')}. ` : ''}This pull request adds ${pkg.name} ${pkg.version} (${pkg.ecosystem}). Advisories: ${ids}.`,
+    suggestedFix: malware ? `Remove ${pkg.name} now. If it was installed anywhere, replace the keys on that computer.`
+      : known.length ? `Upgrade ${pkg.name} to ${known[known.length - 1]} or later.${open ? ` ${open} of them ${open === 1 ? 'has' : 'have'} no fixed version listed.` : ''}`
+        : `No later fixed version is listed. Consider removing or replacing ${pkg.name}.`,
   };
 }
