@@ -147,7 +147,11 @@ export async function scanPullRequest(
     const base = file.status === 'added' || !pull.baseSha || !isDependencyFile(before) ? null : (await read(before, pull.baseSha).catch(() => null))?.text ?? null;
     for (const pkg of introducedDependencies(file.path, base, head)) introduced.push({ file: file.path, head, pkg });
     const odd = introducedUnread(file.path, base, head);
-    if (odd.length > 0) notes.push(`${file.path}: ${odd.length} added ${odd.length === 1 ? 'entry names' : 'entries name'} no exact version this check can look up, such as "${odd[0].slice(0, 80)}".`);
+    if (odd.length > 0) {
+      // Only the line number: the entry itself can hold a password, for example in the address of a private package.
+      const line = head.split('\n').findIndex(text => text.includes(odd[0])) + 1;
+      notes.push(`${file.path}: ${odd.length} added ${odd.length === 1 ? 'entry names' : 'entries name'} no exact version this check can look up${line > 0 ? `, the first on line ${line}` : ''}.`);
+    }
   }
   // One OSV query per distinct package, even when several lock files add it.
   const unique = new Map<string, (typeof introduced)[number]>();

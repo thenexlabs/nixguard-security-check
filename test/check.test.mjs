@@ -184,7 +184,7 @@ test('lock files written another way are read, and what names no exact version i
   assert.deepEqual(names('yarn.lock', '<html>not a lock'), [[], 1]);
   assert.deepEqual(names('requirements.txt', '# c\n-r requirements-base.txt\n-r base.txt\n--index-url https://pypi.org/simple\ndjango \\\n  ==2.0 \\\n  --hash=sha256:aa\njinja2>=2,==2.0\nuvicorn[standard]==0.1 ; python_version > "3"\nflask>=0.1,<0.5\nrequests\nx==1.*\nepoch==1!2.0\n'), [['django@2.0', 'jinja2@2.0', 'uvicorn@0.1', 'epoch@1!2.0'], 4]);
   const r = await run({ files: [{ filename: 'requirements.txt', status: 'modified', additions: 1, deletions: 0, patch: '@@ -1 +1,2 @@\n+x' }], contents: readAt('requirements.txt', 'old>=1\n', 'old>=1\nflask>=0.1\n') });
-  assert.match(r.printed, /::warning::requirements\.txt: 1 added entry names no exact version .*flask/);
+  assert.match(r.printed, /::warning::requirements\.txt: 1 added entry names no exact version .*the first on line 2\./);
 });
 
 test('a renamed file, more than one page, a refused name and more than 40 advisories', async () => {
@@ -232,4 +232,13 @@ test('fail-if-incomplete, and the start file runs through a link', async () => {
   const r = spawnSync(process.execPath, [join(dir, 'action/dist/index.js')], { env: {}, encoding: 'utf8' });
   assert.equal(r.status, 1);
   assert.match(r.stdout, /No GitHub token/);
+});
+
+test('an entry that cannot be looked up is named by its line, so a password in its address is never printed', async () => {
+  const password = 'pass' + 'Word1234';
+  const text = `requests==2.32.0\nprivate @ git+https://user:${password}@git.example.com/private.git\n`;
+  const result = await run({ files: [{ filename: 'requirements.txt', status: 'added', patch: '@@ -0,0 +1 @@\n+requests==2.32.0' }], contents: { [`${HEAD}:requirements.txt`]: text } });
+  assert.match(result.printed, /requirements\.txt: 1 added entry names no exact version this check can look up, the first on line 2\./);
+  assert.ok(!result.printed.includes(password));
+  assert.ok(!result.calls.some(call => String(call.body).includes(password)));
 });
