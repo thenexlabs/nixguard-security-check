@@ -252,7 +252,9 @@ test('versions are put in the order of their ecosystem', () => {
     ['RubyGems', '1.0.0.alpha9', '1.0.0.alpha10', '1.0.0.rc1', '1.0.0'],
     ['Go', '0.0.0-20210101000000-abcdef', '0.0.0-20220101000000-012345', '0.1.0'],
     ['PyPI', '2.0.dev1', '2.0a1', '2.0b1', '2.0rc1', '2.0', '2.0-1', '2.0.post2', '2.0.1', '1!1.0'],
-    ['Maven', '1.0-beta1', '1.0-rc1', '1.0', '1.0-1', '1.1'],
+    ['PyPI', '1.0rc0.dev1', '1.0rc', '1.0rc1', '1.0'],
+    ['Maven', '1.0-beta1', '1.0-m2', '1.0-rc1-SNAPSHOT', '1.0-rc1', '1.0-SNAPSHOT', '1.0', '1.0-sp1', '1.0-foo', '1.0-1', '1.0.1', '1.1'],
+    ['Maven', '31.1', '31.1-android', '31.1-jre', '32.0-android'],
     ['Packagist', '1.0.0-beta1', '1.0.0-RC1', '1.0.0', '1.0.0-p1', '1.0.1'],
   ]) {
     for (let i = 0; i + 1 < order.length; i++) assert.ok(compareVersions(ecosystem, order[i], order[i + 1]) < 0 && compareVersions(ecosystem, order[i + 1], order[i]) > 0, `${ecosystem}: ${order[i]} is before ${order[i + 1]}`);
@@ -260,6 +262,7 @@ test('versions are put in the order of their ecosystem', () => {
   assert.equal(compareVersions('Go', 'v1.0', '1.0.0+build'), 0);
   assert.equal(compareVersions('PyPI', '1.0-1', '1.0.post1'), 0);
   assert.equal(compareVersions('Maven', '1.0.final', '1.0'), 0);
+  for (const [a, b] of [['1.0rc', '1.0rc0'], ['1.0.rc-1', '1.0rc1']]) assert.equal(compareVersions('PyPI', a, b), 0);
   const advice = (ecosystem, version, ...fixed) => dependencyFinding('a', 1, { ecosystem, name: 'x', version }, fixed.map((f, i) => ({ id: `A-${i}`, aliases: [], severity: 'high', fixed: f }))).suggestedFix;
   assert.equal(advice('PyPI', '1.2.3', ['1.2.3.post1']), 'Upgrade x to 1.2.3.post1 or later.');
   assert.equal(advice('npm', '1.0.0-alpha', ['1.0.0'], ['1.0.0-post.1']), 'Upgrade x to 1.0.0 or later.');

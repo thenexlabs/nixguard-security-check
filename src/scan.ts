@@ -701,17 +701,23 @@ export function readOsvVuln(data: unknown, pkg: Dependency): OsvVuln | null {
 }
 
 // PyPI, Maven and Packagist also have versions after a release (1.0.post1, 1.0-1). Everywhere else what follows the
-// numbers is a pre-release. Oldest first; a release itself is 0. A word that is not here is a pre-release.
+// numbers is a pre-release. Oldest first; a release itself is 0. A word that is not here is a pre-release, but in Maven it is after the release.
 const STAGED = new Set<Ecosystem>(['PyPI', 'Maven', 'Packagist']);
 const STAGE: Record<string, number> = { dev: -9, a: -8, alpha: -8, b: -7, beta: -7, m: -6, milestone: -6, c: -5, cr: -5, pre: -5, preview: -5, rc: -5, final: 0, ga: 0, release: 0, sp: 1, p: 1, pl: 1, patch: 1, post: 1, r: 1, rev: 1 };
+const MAVEN: Record<string, number> = { alpha: -8, beta: -7, milestone: -6, cr: -5, rc: -5, snapshot: -1, final: 0, ga: 0, release: 0, sp: 1 };
 /** 4.17.9 is before 4.17.21, 1.0-beta.2 before 1.0-rc.1, and that before 1.0. Close to every ecosystem's own order. */
 export function compareVersions(ecosystem: Ecosystem, a: string, b: string): number {
   const staged = STAGED.has(ecosystem), gems = ecosystem === 'RubyGems', semver = !staged && !gems;
+  const maven = ecosystem === 'Maven', words = maven ? MAVEN : STAGE;
+  // 1.0-1 is another way to write 1.0.post1, except in Maven, where a1, b1 and m1 are short for alpha1, beta1 and milestone1.
+  // In PyPI a word with no number has number 0: 1.0rc is 1.0rc0.
+  const split = (rest: string) => (maven
+    ? rest.replace(/(?<![a-z])[abm](?=\d)/g, letter => ({ a: 'alpha', b: 'beta' })[letter] ?? 'milestone')
+    : rest.replace(/^-(?=\d)/, 'post').replace(/[a-z]+(?![a-z]|[-_.]?\d)/g, word => (ecosystem === 'PyPI' ? `${word}0` : word)));
   const read = (text: string) => {
     const [, epoch = '0', numbers = '', rest] = /^v?(?:(\d+)!)?(\d+(?:\.\d+)*)?([^+]*)/.exec(semver ? text : text.toLowerCase())!;
     // SemVer compares each part between dots whole and with its case (alpha10 is before alpha9); the others split words from numbers.
-    // 1.0-1 is another way to write 1.0.post1.
-    const parts = semver ? rest.match(/[A-Za-z\d][A-Za-z\d-]*/g) : (staged ? rest.replace(/^-(?=\d)/, 'post') : rest).match(/\d+|[a-z]+/g);
+    const parts = semver ? rest.match(/[A-Za-z\d][A-Za-z\d-]*/g) : (staged ? split(rest) : rest).match(/\d+|[a-z]+/g);
     return { numbers: [epoch, ...numbers.split('.')].map(Number), rest: parts ?? [] };
   };
   const x = read(a), y = read(b);
@@ -722,13 +728,13 @@ export function compareVersions(ecosystem: Ecosystem, a: string, b: string): num
     // Only the first part makes a pre-release: rc.1 is after rc. In SemVer a number is before a word; in RubyGems any word is before a number, and before nothing.
     const stage = (part: string | undefined, number: boolean) => {
       if (part === undefined) return 0;
-      if (number) return i ? 0.5 : -10;
-      if (staged) return Object.hasOwn(STAGE, part) ? STAGE[part] : -5;
+      if (number) return maven ? 3 : i ? 0.5 : -10;
+      if (staged) return Object.hasOwn(words, part) ? words[part] : maven ? 2 : -5;
       return i && semver ? 0.6 : -5;
     };
     const d = isNumber[0] && isNumber[1] ? Number(p) - Number(q) : stage(p, isNumber[0]) - stage(q, isNumber[1]);
     if (d) return d;
-    if (p !== undefined && q !== undefined && !isNumber[0] && p !== q && !(staged && Object.hasOwn(STAGE, p) && Object.hasOwn(STAGE, q))) return p < q ? -1 : 1;
+    if (p !== undefined && q !== undefined && !isNumber[0] && p !== q && !(staged && Object.hasOwn(words, p) && Object.hasOwn(words, q))) return p < q ? -1 : 1;
   }
   return 0;
 }
