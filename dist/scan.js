@@ -688,11 +688,25 @@ export function readOsvVuln(data         , pkg            )                 {
   return { id: data.id, aliases, summary: clip(data.summary, 300) || undefined, severity: severityOf(data, affected), fixed: [...fixed] };
 }
 
-/** By the numbers in them: 4.17.9 is before 4.17.21. */
+// Before a release, oldest first; a release itself is 0; after it, 1. A word that is not here is a pre-release.
+const STAGE                         = { dev: -9, a: -8, alpha: -8, b: -7, beta: -7, m: -6, milestone: -6, c: -5, cr: -5, pre: -5, preview: -5, rc: -5, final: 0, ga: 0, release: 0, sp: 1, p: 1, pl: 1, patch: 1, post: 1, r: 1, rev: 1 };
+/** 4.17.9 is before 4.17.21, 1.0-beta.2 before 1.0-rc.1, that before 1.0, and that before 1.0.post1. Close to every ecosystem's own order. */
 export function compareVersions(a        , b        )         {
-  const numbers = (v        ) => v.replace(/^v/, '').split(/[.+_-]/).map(part => (/^\d+$/.test(part) ? Number(part) : -1));
-  const x = numbers(a), y = numbers(b);
-  for (let i = 0; i < Math.max(x.length, y.length); i++) { const d = (x[i] ?? 0) - (y[i] ?? 0); if (d) return d; }
+  const read = (text        ) => {
+    const [, epoch = '0', numbers = '', rest] = /^v?(?:(\d+)!)?(\d+(?:\.\d+)*)?([^+]*)/.exec(text.toLowerCase()) ;
+    return { numbers: [epoch, ...numbers.split('.')].map(Number), rest: rest.match(/\d+|[a-z]+/g) ?? [] };
+  };
+  const x = read(a), y = read(b);
+  for (let i = 0; i < Math.max(x.numbers.length, y.numbers.length); i++) { const d = (x.numbers[i] ?? 0) - (y.numbers[i] ?? 0); if (d) return d; }
+  for (let i = 0; i < Math.max(x.rest.length, y.rest.length); i++) {
+    const [p, q] = [x.rest[i], y.rest[i]];
+    const isNumber = [p, q].map(part => part !== undefined && /^\d/.test(part));
+    // 1.0-1 is before 1.0, but rc.1 is after rc.
+    const stage = (part                    , number         ) => (part === undefined ? 0 : number ? (i ? 0.5 : -10) : Object.hasOwn(STAGE, part) ? STAGE[part] : -5);
+    const d = isNumber[0] && isNumber[1] ? Number(p) - Number(q) : stage(p, isNumber[0]) - stage(q, isNumber[1]);
+    if (d) return d;
+    if (p !== undefined && q !== undefined && !isNumber[0] && !Object.hasOwn(STAGE, p) && p !== q) return p < q ? -1 : 1;
+  }
   return 0;
 }
 
@@ -713,6 +727,7 @@ export function dependencyFinding(file        , line        , pkg            , v
   const fixes = sorted.map(v => v.fixed.filter(f => compareVersions(f, pkg.version) > 0).sort(compareVersions)[0]);
   const known = fixes.filter(f => f !== undefined).sort(compareVersions);
   const open = fixes.length - known.length;
+  const listed = [...new Set(sorted.flatMap(v => v.fixed))].slice(0, 5);
   const malware = sorted.some(v => /^MAL-/.test(v.id));
   return {
     file, line, severity: sorted[0]?.severity ?? 'high', category: 'dependency', source: 'scan',
@@ -720,6 +735,7 @@ export function dependencyFinding(file        , line        , pkg            , v
     why: `${sorted[0]?.summary ? `${sorted[0].summary.replace(/\.$/, '')}. ` : ''}This pull request adds ${pkg.name} ${pkg.version} (${pkg.ecosystem}). Advisories: ${ids}.`,
     suggestedFix: malware ? `Remove ${pkg.name} now. If it was installed anywhere, replace the keys on that computer.`
       : known.length ? `Upgrade ${pkg.name} to ${known[known.length - 1]} or later.${open ? ` ${open} of them ${open === 1 ? 'has' : 'have'} no fixed version listed.` : ''}`
-        : `No later fixed version is listed. Consider removing or replacing ${pkg.name}.`,
+        : listed.length ? `Fixed versions listed: ${listed.join(', ')}. Check which one is right for you.`
+          : `No fixed version is listed. Consider removing or replacing ${pkg.name}.`,
   };
 }
