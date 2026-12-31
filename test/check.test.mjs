@@ -218,11 +218,11 @@ test('keys by their right names, and what only looks like one', () => {
   assert.equal(name(`x = "sk-ant-api03-${mixed}"`), 'An Anthropic API key');
   assert.equal(name(`x = "sk-${'proj-'}${mixed}"`), 'An OpenAI API key');
   assert.equal(name('-----BEGIN PGP PRIVATE KEY ' + 'BLOCK-----'), 'A private key');
-  assert.equal(name('url: postgres://postgres:postgres@localhost:5432/test'), undefined);
+  assert.equal(name('url: postgres://postgres:' + 'postgres@localhost:5432/test'), undefined);
   assert.equal(name('url: postgres://app:' + 'hunter2x@db.example.net/test'), 'A database URL with a password');
-  assert.equal(name('SLACK=xoxb-your-bot-token'), undefined);
+  assert.equal(name('SLACK=xoxb-' + 'your-bot-token'), undefined);
   assert.equal(name('SLACK=xoxb-' + '123456789012-' + mixed), 'A Slack token');
-  assert.equal(name('class="sk-some-very-long-kebab-case-class-name-that-goes-on-and-on"'), undefined);
+  assert.equal(name('class="sk-' + 'some-very-long-kebab-case-class-name-that-goes-on-and-on"'), undefined);
 });
 
 test('fail-if-incomplete, and the start file runs through a link', async () => {
