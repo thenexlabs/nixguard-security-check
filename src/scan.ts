@@ -715,20 +715,21 @@ export function compareVersions(ecosystem: Ecosystem, a: string, b: string): num
     ? rest.replace(/(?<![a-z])[abm](?=\d)/g, letter => ({ a: 'alpha', b: 'beta' })[letter] ?? 'milestone')
     : rest.replace(/^-(?=\d)/, 'post').replace(/[a-z]+(?![a-z]|[-_.]?\d)/g, word => (ecosystem === 'PyPI' ? `${word}0` : word)));
   const read = (text: string) => {
-    const [, epoch = '0', numbers = '', rest] = /^v?(?:(\d+)!)?(\d+(?:\.\d+)*)?([^+]*)/.exec(semver ? text : text.toLowerCase())!;
-    // SemVer compares each part between dots whole and with its case (alpha10 is before alpha9); the others split words from numbers.
-    const parts = semver ? rest.match(/[A-Za-z\d][A-Za-z\d-]*/g) : (staged ? split(rest) : rest).match(/\d+|[a-z]+/g);
+    const [, epoch = '0', numbers = '', rest] = /^v?(?:(\d+)!)?(\d+(?:\.\d+)*)?([^+]*)/.exec(semver && ecosystem !== 'NuGet' ? text : text.toLowerCase())!;
+    // SemVer compares each part between dots whole and with its case, but NuGet ignores case (alpha10 is before alpha9); the others split words from numbers.
+    const parts = semver ? rest.match(/[A-Za-z\d][A-Za-z\d-]*/g) : (staged ? split(rest) : rest.replace(/-/g, '.pre.')).match(/\d+|[a-z]+/g);
     return { numbers: [epoch, ...numbers.split('.')].map(Number), rest: parts ?? [] };
   };
   const x = read(a), y = read(b);
   for (let i = 0; i < Math.max(x.numbers.length, y.numbers.length); i++) { const d = (x.numbers[i] ?? 0) - (y.numbers[i] ?? 0); if (d) return d; }
   for (let i = 0; i < Math.max(x.rest.length, y.rest.length); i++) {
-    const [p, q] = [x.rest[i], y.rest[i]];
+    // RubyGems reads a missing part as 0, and 1.0-1 as 1.0.pre.1.
+    const [p, q] = [x.rest[i], y.rest[i]].map((part): string | undefined => part ?? (gems ? '0' : undefined));
     const isNumber = [p, q].map(part => part !== undefined && /^\d+$/.test(part));
-    // Only the first part makes a pre-release: rc.1 is after rc. In SemVer a number is before a word; in RubyGems any word is before a number, and before nothing.
+    // Only the first part makes a pre-release: rc.1 is after rc. In SemVer a number is before a word; in RubyGems any word is before a number.
     const stage = (part: string | undefined, number: boolean) => {
       if (part === undefined) return 0;
-      if (number) return maven ? 3 : i ? 0.5 : -10;
+      if (number) return maven ? 3 : i || gems ? 0.5 : -10;
       if (staged) return Object.hasOwn(words, part) ? words[part] : maven ? 2 : -5;
       return i && semver ? 0.6 : -5;
     };
